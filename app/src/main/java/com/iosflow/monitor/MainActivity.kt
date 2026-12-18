@@ -224,6 +224,7 @@ class MainActivity : ComponentActivity() {
             var quickReloginTarget by remember { mutableStateOf<CarrierAccount?>(null) }
             var webLoginCarrier by remember { mutableStateOf<Carrier?>(null) }
             var webLoginInitialPhone by remember { mutableStateOf("") }
+            var webLoginUrlKey by remember { mutableStateOf("") }
             var webExtractSeq by remember { mutableIntStateOf(0) }
             var prefilledCookie by remember { mutableStateOf<String?>(null) }
             var prefilledExtraJson by remember { mutableStateOf<String?>(null) }
@@ -507,8 +508,9 @@ class MainActivity : ComponentActivity() {
                         AccountEditorSheet(
                             editingAccount = editingAccount,
                             onDismiss = { showEditor = false },
-                            onOpenWebLogin = { carrier, phone ->
+                            onOpenWebLogin = { carrier, phone, urlKey ->
                                 webLoginInitialPhone = phone
+                                webLoginUrlKey = urlKey
                                 webLoginCarrier = carrier
                             },
                             webExtractSeq = webExtractSeq,
@@ -529,8 +531,10 @@ class MainActivity : ComponentActivity() {
                         CarrierWebLoginDialog(
                             carrier = activeWebCarrier,
                             initialPhone = webLoginInitialPhone,
+                            initialUrlKey = webLoginUrlKey,
                             onDismiss = {
                                 webLoginCarrier = null
+                                webLoginUrlKey = ""
                                 quickReloginTarget = null
                             },
                             onExtracted = { cookie, extraJson, detectedPhone ->

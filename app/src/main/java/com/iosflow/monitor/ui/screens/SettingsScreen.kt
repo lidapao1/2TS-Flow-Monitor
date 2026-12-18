@@ -1,5 +1,10 @@
 package com.iosflow.monitor.ui.screens
 
+import android.app.AlarmManager
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AccessAlarm
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BugReport
@@ -40,6 +46,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,6 +57,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.iosflow.monitor.service.KeepAliveScheduler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -102,11 +114,38 @@ fun SettingsScreen(
     onShowDisclaimer: () -> Unit
 ) {
     val colors = LocalLiquidColors.current
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val topInset = rememberAdaptiveTopInset()
     val navBottom = rememberAdaptiveNavInset()
     val clipboardManager = LocalClipboardManager.current
     var showWebhookEditor by remember { mutableStateOf(false) }
     val activePack = remember(settings.themePackId) { ThemePackCatalog.findById(settings.themePackId) }
+
+    fun checkExactAlarmAllowed(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                context.getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() == true
+            }.getOrDefault(true)
+        } else {
+            true
+        }
+    }
+
+    var isExactAlarmAllowed by remember { mutableStateOf(checkExactAlarmAllowed()) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val allowed = checkExactAlarmAllowed()
+                isExactAlarmAllowed = allowed
+                if (allowed) {
+                    KeepAliveScheduler.ensureScheduled(context)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -246,6 +285,35 @@ fun SettingsScreen(
                     trailingText = if (isBatteryOptimizationIgnored) "已开启" else "去设置",
                     showChevron = !isBatteryOptimizationIgnored,
                     onClick = onRequestBatteryOptimization
+                )
+                IosRowDivider()
+                IosRow(
+                    icon = Icons.Rounded.AccessAlarm,
+                    iconTint = if (isExactAlarmAllowed) SettingsAppleGreen else SettingsAppleOrange,
+                    title = "精准定时保活 (防 30 分钟断线)",
+                    subtitle = if (isExactAlarmAllowed) {
+                        "已授权 4 分钟 Doze 精准唤醒续触移动会话"
+                    } else {
+                        "建议开启闹钟与提醒权限，防止息屏省电延迟超 30 分钟断线"
+                    },
+                    trailingText = if (isExactAlarmAllowed) "已开启" else "去开启",
+                    showChevron = !isExactAlarmAllowed,
+                    onClick = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                        Uri.parse("package:${context.packageName}")
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }.onFailure {
+                                onShowToast("当前系统无需或不支持单独跳转闹钟权限")
+                            }
+                        } else {
+                            onShowToast("当前安卓版本默认已支持精准定时保活")
+                        }
+                    }
                 )
                 IosRowDivider()
                 IosRow(

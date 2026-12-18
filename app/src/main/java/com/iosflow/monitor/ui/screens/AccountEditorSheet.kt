@@ -121,6 +121,7 @@ private enum class SimpleEntryMode {
 }
 
 private enum class MobileSmsChannel {
+    APP_DIRECT,
     H5_APP_GATEWAY,
     WEB_SSO
 }
@@ -130,7 +131,7 @@ private enum class MobileSmsChannel {
 fun AccountEditorSheet(
     editingAccount: CarrierAccount?,
     onDismiss: () -> Unit,
-    onOpenWebLogin: (Carrier, String) -> Unit,
+    onOpenWebLogin: (Carrier, String, String) -> Unit,
     webExtractSeq: Int = 0,
     prefilledCookie: String?,
     prefilledExtraJson: String?,
@@ -184,10 +185,10 @@ fun AccountEditorSheet(
         val activeChannel = CarrierAuthService.activeMobileSmsChannelForPhone(
             editingAccount?.phone.orEmpty()
         )
-        val initial = if (activeChannel == "WEB_SSO") {
-            MobileSmsChannel.WEB_SSO
-        } else {
-            MobileSmsChannel.H5_APP_GATEWAY
+        val initial = when (activeChannel) {
+            "H5_APP_GATEWAY" -> MobileSmsChannel.H5_APP_GATEWAY
+            "WEB_SSO" -> MobileSmsChannel.WEB_SSO
+            else -> MobileSmsChannel.APP_DIRECT
         }
         mutableStateOf(initial)
     }
@@ -457,6 +458,7 @@ fun AccountEditorSheet(
             val res = when (carrier) {
                 Carrier.UNICOM -> CarrierAuthService.sendUnicomSms(cleanPhone)
                 Carrier.MOBILE -> when (mobileSmsChannel) {
+                    MobileSmsChannel.APP_DIRECT -> CarrierAuthService.requestMobileAppDirectSms(cleanPhone)
                     MobileSmsChannel.H5_APP_GATEWAY -> CarrierAuthService.requestMobileH5AppSms(cleanPhone)
                     MobileSmsChannel.WEB_SSO -> CarrierAuthService.requestMobileNativeSms(cleanPhone)
                 }
@@ -503,6 +505,11 @@ fun AccountEditorSheet(
             val res = when (carrier) {
                 Carrier.UNICOM -> CarrierAuthService.loginUnicomSms(cleanPhone, cleanCode)
                 Carrier.MOBILE -> when (mobileSmsChannel) {
+                    MobileSmsChannel.APP_DIRECT -> CarrierAuthService.loginMobileAppDirectSms(
+                        phone = cleanPhone,
+                        code = cleanCode,
+                        savedServicePassword = optionalMobileServicePwd.trim()
+                    )
                     MobileSmsChannel.H5_APP_GATEWAY -> CarrierAuthService.loginMobileH5AppSms(
                         phone = cleanPhone,
                         code = cleanCode,
@@ -736,10 +743,16 @@ fun AccountEditorSheet(
                         )
                         if (entryMode == SimpleEntryMode.SMS) {
                             val smsChannels = remember {
-                                listOf(MobileSmsChannel.H5_APP_GATEWAY, MobileSmsChannel.WEB_SSO)
+                                listOf(
+                                    MobileSmsChannel.APP_DIRECT,
+                                    MobileSmsChannel.H5_APP_GATEWAY,
+                                    MobileSmsChannel.WEB_SSO
+                                )
                             }
                             IosSegmentedControl(
-                                items = remember { listOf("微厅App网关(免滑块)", "网厅SSO+微厅72h") },
+                                items = remember {
+                                    listOf("App长效直连", "微厅(30分钟)", "网厅(2小时)")
+                                },
                                 selectedIndex = smsChannels.indexOf(mobileSmsChannel).coerceAtLeast(0),
                                 onSelect = { idx ->
                                     mobileSmsChannel = smsChannels[idx]
@@ -754,27 +767,58 @@ fun AccountEditorSheet(
                                         .padding(horizontal = 14.dp, vertical = 10.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    val isGateway = mobileSmsChannel == MobileSmsChannel.H5_APP_GATEWAY
-                                    Text(
-                                        text = if (isGateway) {
-                                            "微厅 App 网关协议 · 独立会话不挤官方 App"
-                                        } else {
-                                            "网厅 SSO + 微厅 72h 双通道自愈"
-                                        },
-                                        color = IOS_BLUE,
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = if (isGateway) {
-                                            "走 wx.10086.cn / h.app.coc.10086.cn 官方微厅网关，免滑块验证、独立获取 JSESSIONID 与官方中国移动 App 互不挤下线；验证码 5 分钟内有效。"
-                                        } else {
-                                            "走 login.10086.cn 登录并自动串联微厅 72h 通道；填入下方服务密码后可在过期时后台静默续期。"
-                                        },
-                                        color = colors.textSecondary,
-                                        fontSize = 11.5.sp,
-                                        lineHeight = 16.sp
-                                    )
+                                    when (mobileSmsChannel) {
+                                        MobileSmsChannel.APP_DIRECT -> {
+                                            Text(
+                                                text = "移动 App 12.5.6 免抓包直连 · 数周至数月自动换票",
+                                                color = IOS_BLUE,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "⚠️ 会顶掉中国移动官方 App（官方 420000 单设备互斥，期间勿开官方移动 App）",
+                                                color = colors.accentOrange,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "免 Root、免抓包：直接调用官方 App 登录网关签发长期 refreshToken；每 30 分钟会话到期时后台自动通过 newuamauthlogin/login 静默换取新 JSESSIONID 并轮换票据，彻底突破 30 分钟硬断线。",
+                                                color = colors.textSecondary,
+                                                fontSize = 11.5.sp,
+                                                lineHeight = 16.sp
+                                            )
+                                        }
+
+                                        MobileSmsChannel.H5_APP_GATEWAY -> {
+                                            Text(
+                                                text = "微厅 App 网关 · 独立会话不顶官方 App（约 30 分钟上限）",
+                                                color = IOS_BLUE,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "走 h.app.coc.10086.cn 独立网关，不挤掉官方移动 App 且免滑块；但移动服务端按创建时间约 30 分钟强制回收会话（发心跳也无法突破），仅适合临时不挤号查询。",
+                                                color = colors.textSecondary,
+                                                fontSize = 11.5.sp,
+                                                lineHeight = 16.sp
+                                            )
+                                        }
+
+                                        MobileSmsChannel.WEB_SSO -> {
+                                            Text(
+                                                text = "网厅 SSO 通道 · 不顶官方 App（约 2 小时上限）",
+                                                color = IOS_BLUE,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "走 login.10086.cn 拼图滑块验证码登录，不挤掉官方移动 App，服务端 SSO 凭证最长约 2 小时。",
+                                                color = colors.textSecondary,
+                                                fontSize = 11.5.sp,
+                                                lineHeight = 16.sp
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -926,7 +970,7 @@ fun AccountEditorSheet(
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Text(
-                                        text = "移动官方 App 12.5 登录网关（client.app.coc.10086.cn）对手机号使用壳内 libcmcc_security.so 私有加密，无法纯靠外部短信伪造信封。只需用抓包工具（安卓 Reqable / HttpCanary，iOS Stream）对下方域名开启 HTTPS 解密，点「打开中国移动App」冷启动一次，导入 .har / JSON 或复制 autoLogin 请求粘贴，即可进入数月免短信自动 autoLogin 长效保活（不想挤掉官方 App 请用左侧「免抓包验证码 → 微厅App网关」）。",
+                                        text = "无需 Root 或抓包可直接用左侧「免抓包验证码 → App长效直连」一键收短信签发 refreshToken！若你已有抓包工具（安卓 Reqable / HttpCanary，iOS Stream，BoxJS）导出的 .har / JSON 或 autoLogin 请求体，也可在此直接导入使用。",
                                         color = colors.textSecondary,
                                         fontSize = 11.5.sp,
                                         lineHeight = 16.5.sp
@@ -1155,7 +1199,7 @@ fun AccountEditorSheet(
                                     statusFeedback = null
                                 }
                                 CompactLinkText("网页登录提取") {
-                                    onOpenWebLogin(carrier, phone.trim())
+                                    onOpenWebLogin(carrier, phone.trim(), "")
                                 }
                             }
 
@@ -1171,7 +1215,7 @@ fun AccountEditorSheet(
                                     statusFeedback = null
                                 }
                                 CompactLinkText("网页登录提取") {
-                                    onOpenWebLogin(carrier, phone.trim())
+                                    onOpenWebLogin(carrier, phone.trim(), "")
                                 }
                             }
 
@@ -1182,7 +1226,7 @@ fun AccountEditorSheet(
                                     statusFeedback = null
                                 }
                                 CompactLinkText("网页登录提取") {
-                                    onOpenWebLogin(carrier, phone.trim())
+                                    onOpenWebLogin(carrier, phone.trim(), "")
                                 }
                             }
                         }
@@ -1269,13 +1313,42 @@ fun AccountEditorSheet(
             challenge = pendingChallenge,
             onDismiss = {
                 activeRiskChallenge = null
-                validationError = "已取消联通安全验证"
+                validationError = if (pendingChallenge.carrier == Carrier.MOBILE) {
+                    "已取消中国移动官方滑块验证"
+                } else {
+                    "已取消联通安全验证"
+                }
             },
             onResultToken = { resultToken ->
                 activeRiskChallenge = null
                 val cleanPhone = phone.trim()
                 coroutineScope.launch {
                     when (pendingChallenge.action) {
+                        "cmcc_app_login_214100" -> {
+                            isLoggingIn = true
+                            when (
+                                val res = CarrierAuthService.loginMobileAppDirectSms(
+                                    phone = cleanPhone,
+                                    code = smsCode.trim(),
+                                    savedServicePassword = optionalMobileServicePwd.trim(),
+                                    challengeId = pendingChallenge.verificationId,
+                                    riskToken = resultToken
+                                )
+                            ) {
+                                is DirectLoginResult.Success -> {
+                                    isLoggingIn = false
+                                    saveDirectLoginResult(res, cleanPhone)
+                                }
+                                is DirectLoginResult.NeedRiskVerify -> {
+                                    isLoggingIn = false
+                                    activeRiskChallenge = res.challenge
+                                }
+                                is DirectLoginResult.Failed -> {
+                                    isLoggingIn = false
+                                    validationError = res.message
+                                }
+                            }
+                        }
                         "send_sms" -> {
                             isSendingSms = true
                             when (val res = CarrierAuthService.sendUnicomSms(cleanPhone, pendingChallenge.verificationId, resultToken)) {

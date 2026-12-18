@@ -53,12 +53,15 @@ object SessionHealthAnalyzer {
             }
 
             Carrier.MOBILE -> {
-                val isAppEnvelope = MobileClient.tryParseCmccAutoLoginEnvelope(token) != null ||
-                    token.contains("autoLogin", ignoreCase = true) ||
-                    token.contains("reqBody", ignoreCase = true) ||
-                    token.contains("\"xk\"", ignoreCase = true)
-                val isH5Gateway = !isAppEnvelope && MobileClient.isCmccH5GatewayAccount(account)
-                val isNativeAppCookieOnly = !isAppEnvelope && !isH5Gateway &&
+                val isAppDirectRefresh = CmccAppDirectAuth.tryParseRefreshToken(token) != null
+                val isAppEnvelope = !isAppDirectRefresh && (
+                    MobileClient.tryParseCmccAutoLoginEnvelope(token) != null ||
+                        token.contains("autoLogin", ignoreCase = true) ||
+                        token.contains("reqBody", ignoreCase = true) ||
+                        token.contains("\"xk\"", ignoreCase = true)
+                    )
+                val isH5Gateway = !isAppDirectRefresh && !isAppEnvelope && MobileClient.isCmccH5GatewayAccount(account)
+                val isNativeAppCookieOnly = !isAppDirectRefresh && !isAppEnvelope && !isH5Gateway &&
                     cookie.contains("JSESSIONID=", ignoreCase = false) &&
                     cookie.contains("UID=", ignoreCase = false) &&
                     cookie.contains("ticketID=", ignoreCase = false)
@@ -66,20 +69,20 @@ object SessionHealthAnalyzer {
                 val hasUuid = cookie.contains("uuid=", ignoreCase = true)
                 val hasSavedPwd = extra?.optString("mobilePassword", "").orEmpty().isNotBlank()
                 when {
+                    isAppDirectRefresh -> SessionHealthInfo(
+                        badgeText = "移动App 12.5 · 免抓包长效",
+                        detailText = "refreshToken 自动换票续期（每30分钟静默换新会话，与官方App互斥）",
+                        isLongLived = true
+                    )
                     isAppEnvelope -> SessionHealthInfo(
                         badgeText = "移动App 12.5 · 长效信封",
                         detailText = "加密信封直连保活（注：与官方App可能互挤）",
                         isLongLived = true
                     )
-                    isH5Gateway && hasSavedPwd -> SessionHealthInfo(
-                        badgeText = "微厅网关 + 密码双保险",
-                        detailText = "h.app.coc.10086.cn 免滑块保活，失效时自动尝试服务密码接管",
-                        isLongLived = true
-                    )
                     isH5Gateway -> SessionHealthInfo(
-                        badgeText = "微厅App网关 · 独立保活",
-                        detailText = "h.app.coc.10086.cn 免滑块独立会话，不挤官方App",
-                        isLongLived = true
+                        badgeText = "微厅App网关 · 约30分钟",
+                        detailText = "独立会话不顶官方App，但移动服务端约30分钟强制过期；需长期在线请切换「App长效直连(免抓包)」",
+                        isLongLived = false
                     )
                     hasSso && hasUuid -> SessionHealthInfo(
                         badgeText = "SSO + 微厅72h双通道自愈",

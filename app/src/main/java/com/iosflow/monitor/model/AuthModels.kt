@@ -4,7 +4,8 @@ data class UnicomRiskChallenge(
     val verificationId: String,
     val url: String,
     val contextJson: String,
-    val action: String // "send_sms", "login_sms", or "login_pwd"
+    val action: String, // "send_sms", "login_sms", "login_pwd", or "cmcc_app_login_214100"
+    val carrier: Carrier = Carrier.UNICOM
 )
 
 data class NativeSliderTrackPoint(

@@ -9,7 +9,7 @@ object RedactedLogFormatter {
     private val PHONE_REGEX = Regex("(?<!\\d)(1[3-9]\\d)\\d{4}(\\d{4})(?!\\d)")
 
     private val KV_SECRET_REGEX = Regex(
-        "(?i)\\b(cmccssotoken|token_online|ecs_token|jsessionid-cmcc|jsessionid|ticketid|d\\.sid|uuid|uid|x-token|x-sign|access_token|refresh_token|authorization|cookie|token|password|telecomPassword|mobilePassword|secret|session|xk|mobileH5Xk|cellNum|cid|appId|chat_id|device_key|webhookUrl|desmobile|userLoginName)\\s*=\\s*([^;\\s,&\"'\\n\\r]{5,})"
+        "(?i)\\b(cmccssotoken|token_online|ecs_token|jsessionid-cmcc|jsessionid|ticketid|d\\.sid|uuid|uid|x-token|x-sign|access_token|refresh_token|refreshToken|riskToken|ssv|authorization|cookie|token|password|telecomPassword|mobilePassword|secret|session|xk|mobileH5Xk|cellNum|cid|appId|chat_id|device_key|webhookUrl|desmobile|userLoginName)\\s*=\\s*([^;\\s,&\"'\\n\\r]{5,})"
     )
 
     private val HEADER_SECRET_REGEX = Regex(
@@ -17,7 +17,7 @@ object RedactedLogFormatter {
     )
 
     private val JSON_SECRET_REGEX = Regex(
-        "(?i)\"(token|token_online|cookie|password|mobilePassword|telecomPassword|cmccssotoken|ecs_token|jsessionid-cmcc|jsessionid|ticketid|uuid|x-token|secret|xk|mobileH5Xk|cellNum|cid|appId|chat_id|device_key|access_token|webhookUrl|desmobile|userLoginName)\"\\s*:\\s*\"([^\"]{5,})\""
+        "(?i)\"(token|token_online|refreshToken|refresh_token|riskToken|ssv|cookie|password|mobilePassword|telecomPassword|cmccssotoken|ecs_token|jsessionid-cmcc|jsessionid|ticketid|uuid|x-token|secret|xk|mobileH5Xk|cellNum|cid|appId|chat_id|device_key|access_token|webhookUrl|desmobile|userLoginName)\"\\s*:\\s*\"([^\"]{5,})\""
     )
 
     private val ENVELOPE_TOKEN_REGEX = Regex(

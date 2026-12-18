@@ -13,7 +13,9 @@ import android.content.Intent
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
 import com.iosflow.monitor.data.FlowStorage
+import com.iosflow.monitor.network.RedactedLogFormatter
 import com.iosflow.monitor.model.Carrier
 import com.iosflow.monitor.model.QueryResult
 import com.iosflow.monitor.network.KeepAliveCookieInspector
@@ -66,7 +68,11 @@ object KeepAliveScheduler {
             val am = appCtx.getSystemService(AlarmManager::class.java) ?: return
             val pi = buildAlarmPendingIntent(appCtx)
             val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(1_500L)
-            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S && am.canScheduleExactAlarms()) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
         }
     }
 
@@ -108,15 +114,21 @@ object KeepAliveScheduler {
             val latestTs = maxOf(acc.lastRefreshTime, lastHeartbeatByAccount[acc.id] ?: 0L)
             if (acc.id == activeId) {
                 if (overlayActive && (now - latestTs) < MOBILE_MIN_PING_GAP_MS) {
+                    Log.i("2TSCellularReauth", "tick[$source] active skipped gap=${(now - latestTs) / 1000}s")
                     continue
                 }
                 when (val res = MultiCarrierRepository.queryFlow(acc)) {
                     is QueryResult.Success -> {
+                        val isRenew = FlowStorage.shouldCountSnapshotAsSsoRenewal(
+                            res.snapshot.rawSummary,
+                            res.snapshot.updatedCookie
+                        )
                         storage.recordSnapshot(res.snapshot)
                         storage.setAccountQueryError(acc.id, null)
-                        storage.recordBackgroundHeartbeat(acc.id, ssoRenewed = false)
+                        storage.recordBackgroundHeartbeat(acc.id, ssoRenewed = isRenew)
                         lastHeartbeatByAccount[acc.id] = System.currentTimeMillis()
                         storage.setDiagnosticLog("[移动长效守护][$source] 主卡自动续期刷新成功")
+                        Log.i("2TSCellularReauth", RedactedLogFormatter.redact("tick[$source] active SUCCESS: ${res.snapshot.rawSummary}"))
                     }
                     is QueryResult.Error -> {
                         if (res.authExpired) {
@@ -125,34 +137,45 @@ object KeepAliveScheduler {
                         if (res.rawDiagnostic.isNotBlank()) {
                             storage.setDiagnosticLog("[移动长效守护][$source] ${res.message}\n${res.rawDiagnostic}")
                         }
+                        Log.i("2TSCellularReauth", RedactedLogFormatter.redact("tick[$source] active ERROR(expired=${res.authExpired}): ${res.message} | ${res.rawDiagnostic.take(260)}"))
                     }
                 }
             } else {
-                if ((now - latestTs) < MOBILE_MIN_PING_GAP_MS) {
+                if (source != "ForceVerify" && (now - latestTs) < MOBILE_MIN_PING_GAP_MS) {
+                    Log.i("2TSCellularReauth", "tick[$source] secondary skipped gap=${(now - latestTs) / 1000}s")
                     continue
                 }
                 val outcome = MultiCarrierRepository.withAccountLock(acc.id) {
                     val resolved = MultiCarrierRepository.resolveEffectiveAccount(acc)
                     val res = MobileClient.keepAliveSession(resolved)
-                    if (!res.updatedCookie.isNullOrBlank()) {
+                    if (!res.updatedCookie.isNullOrBlank() || !res.updatedToken.isNullOrBlank()) {
                         MultiCarrierRepository.recordCredentialRotation(
                             accountId = acc.id,
                             previousCookie = resolved.cookie,
                             updatedCookie = res.updatedCookie,
-                            previousToken = resolved.token
+                            previousToken = resolved.token,
+                            updatedToken = res.updatedToken
                         )
                     }
                     res
                 }
-                if (!outcome.updatedCookie.isNullOrBlank()) {
-                    storage.updateAccountCookieSilently(acc.id, outcome.updatedCookie)
+                if (!outcome.updatedCookie.isNullOrBlank() || !outcome.updatedToken.isNullOrBlank()) {
+                    storage.updateAccountCookieSilently(
+                        acc.id,
+                        outcome.updatedCookie.orEmpty(),
+                        outcome.updatedToken
+                    )
                 }
                 if (outcome.alive) {
                     storage.recordBackgroundHeartbeat(acc.id, ssoRenewed = outcome.ssoRenewed)
                     storage.setAccountQueryError(acc.id, null)
                     lastHeartbeatByAccount[acc.id] = System.currentTimeMillis()
+                    Log.i("2TSCellularReauth", RedactedLogFormatter.redact("tick[$source] secondary ALIVE: ${outcome.channelNote}"))
                 } else if (outcome.authExpired) {
                     storage.setAccountQueryError(acc.id, "后台会话已过期（${outcome.channelNote}），请点击编辑/重登续期")
+                    Log.i("2TSCellularReauth", RedactedLogFormatter.redact("tick[$source] secondary EXPIRED: ${outcome.channelNote}"))
+                } else {
+                    Log.i("2TSCellularReauth", RedactedLogFormatter.redact("tick[$source] secondary TRANSIENT: ${outcome.channelNote}"))
                 }
             }
         }
@@ -168,14 +191,14 @@ class KeepAliveAlarmReceiver : BroadcastReceiver() {
         val wl = runCatching {
             pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "IosFlowMonitor::KeepAliveAlarm")?.apply {
                 setReferenceCounted(false)
-                acquire(20_000L)
+                acquire(32_000L)
             }
         }.getOrNull()
 
         val pending = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                withTimeoutOrNull(18_000L) {
+                withTimeoutOrNull(29_000L) {
                     KeepAliveScheduler.runKeepAliveTick(appCtx, "Alarm4m")
                 }
             } finally {
@@ -198,7 +221,7 @@ class KeepAliveJobService : JobService() {
         jobScope = scope
         scope.launch {
             try {
-                withTimeoutOrNull(22_000L) {
+                withTimeoutOrNull(38_000L) {
                     KeepAliveScheduler.runKeepAliveTick(appCtx, "Job15m")
                 }
             } finally {

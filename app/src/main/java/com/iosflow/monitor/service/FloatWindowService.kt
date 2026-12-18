@@ -184,6 +184,7 @@ class FloatWindowService : Service() {
     private var lastLowQuotaThreshold = 0.0
     private var lastObservedNetEnv: NetworkEnvSnapshot? = null
     private var lastVpnDropAlertMs: Long = 0L
+    private var lastScreenOffMobileKeepAliveMs: Long = 0L
     private val lastWebhookPushByKey = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     override fun onCreate() {
@@ -811,7 +812,9 @@ class FloatWindowService : Service() {
                 val curSettings = storage.settings.value
                 val intervalSec = curSettings.refreshIntervalSec.coerceAtLeast(5)
                 val hasMobile = storage.activeAccount?.carrier == Carrier.MOBILE ||
-                    storage.accounts.value.any { it.carrier == Carrier.MOBILE && it.cookie.isNotBlank() }
+                    storage.accounts.value.any {
+                        com.iosflow.monitor.network.KeepAliveCookieInspector.hasMobileKeepAliveMaterial(it)
+                    }
                 val effectiveIntervalSec = computeEffectivePollIntervalSec(
                     intervalSec = intervalSec,
                     isInteractive = powerManager.isInteractive,
@@ -833,9 +836,20 @@ class FloatWindowService : Service() {
                 }
                 if (!isActive) break
                 val loopSettings = storage.settings.value
+                val nowLoopMs = System.currentTimeMillis()
                 if (loopSettings.energySavingHideWhenScreenOff && !powerManager.isInteractive) {
-                    renderOverlay()
-                    continue
+                    val runMobileKeepAlive = shouldRunScreenOffMobileKeepAlive(
+                        energySavingHideWhenScreenOff = true,
+                        isInteractive = false,
+                        hasMobileAccount = hasMobile,
+                        nowMillis = nowLoopMs,
+                        lastKeepAliveMillis = lastScreenOffMobileKeepAliveMs
+                    )
+                    if (!runMobileKeepAlive) {
+                        renderOverlay()
+                        continue
+                    }
+                    lastScreenOffMobileKeepAliveMs = nowLoopMs
                 }
                 executeQueryOnce()
             }
@@ -909,7 +923,7 @@ class FloatWindowService : Service() {
         val wakeLock = try {
             powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
                 setReferenceCounted(false)
-                acquire(30_000L)
+                acquire(38_000L)
             }
         } catch (_: Throwable) {
             null
@@ -952,46 +966,6 @@ class FloatWindowService : Service() {
                             }
                         }
                     }
-                    if (now - lastBgMobileKeepAliveMs >= 3 * 60_000L) {
-                        lastBgMobileKeepAliveMs = now
-                        serviceScope.launch(Dispatchers.IO) {
-                            storage.accounts.value
-                                .filter { it.id != account.id && com.iosflow.monitor.network.KeepAliveCookieInspector.hasMobileKeepAliveMaterial(it) }
-                                .forEach { otherMobile ->
-                                    runCatching {
-                                        val outcome = MultiCarrierRepository.withAccountLock(otherMobile.id) {
-                                            val resolvedMobile = MultiCarrierRepository.resolveEffectiveAccount(otherMobile)
-                                            val res = MobileClient.keepAliveSession(resolvedMobile)
-                                            if (!res.updatedCookie.isNullOrBlank()) {
-                                                MultiCarrierRepository.recordCredentialRotation(
-                                                    accountId = otherMobile.id,
-                                                    previousCookie = resolvedMobile.cookie,
-                                                    updatedCookie = res.updatedCookie,
-                                                    previousToken = resolvedMobile.token
-                                                )
-                                            }
-                                            res
-                                        }
-                                        if (!outcome.updatedCookie.isNullOrBlank()) {
-                                            storage.updateAccountCookieSilently(otherMobile.id, outcome.updatedCookie)
-                                        }
-                                        if (outcome.alive) {
-                                            storage.recordBackgroundHeartbeat(otherMobile.id, ssoRenewed = outcome.ssoRenewed)
-                                            storage.setAccountQueryError(otherMobile.id, null)
-                                        } else if (outcome.authExpired) {
-                                            val errMsg = "后台会话已过期（${outcome.channelNote}），请点击编辑/重登续期"
-                                            storage.setAccountQueryError(otherMobile.id, errMsg)
-                                            dispatchRemoteWebhookAsync(
-                                                eventKey = "auth_expired_${otherMobile.id}",
-                                                title = "${otherMobile.name.ifBlank { otherMobile.carrier.shortName }} 会话已过期",
-                                                body = "$errMsg，请打开 2TS 账号页点击去重登。",
-                                                cooldownMs = 6 * 3600_000L
-                                            )
-                                        }
-                                    }
-                                }
-                        }
-                    }
                 }
 
                 is QueryResult.Error -> {
@@ -1021,6 +995,7 @@ class FloatWindowService : Service() {
                     }
                 }
             }
+            runSecondaryMobileKeepAliveIfDue(account.id)
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
@@ -1035,6 +1010,57 @@ class FloatWindowService : Service() {
             }
             renderOverlay()
             updateNotification()
+        }
+    }
+
+    private fun runSecondaryMobileKeepAliveIfDue(activeAccountId: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastBgMobileKeepAliveMs < 3 * 60_000L) return
+        lastBgMobileKeepAliveMs = now
+        serviceScope.launch(Dispatchers.IO) {
+            storage.accounts.value
+                .filter {
+                    it.id != activeAccountId &&
+                        com.iosflow.monitor.network.KeepAliveCookieInspector.hasMobileKeepAliveMaterial(it)
+                }
+                .forEach { otherMobile ->
+                    runCatching {
+                        val outcome = MultiCarrierRepository.withAccountLock(otherMobile.id) {
+                            val resolvedMobile = MultiCarrierRepository.resolveEffectiveAccount(otherMobile)
+                            val res = MobileClient.keepAliveSession(resolvedMobile)
+                            if (!res.updatedCookie.isNullOrBlank() || !res.updatedToken.isNullOrBlank()) {
+                                MultiCarrierRepository.recordCredentialRotation(
+                                    accountId = otherMobile.id,
+                                    previousCookie = resolvedMobile.cookie,
+                                    updatedCookie = res.updatedCookie,
+                                    previousToken = resolvedMobile.token,
+                                    updatedToken = res.updatedToken
+                                )
+                            }
+                            res
+                        }
+                        if (!outcome.updatedCookie.isNullOrBlank() || !outcome.updatedToken.isNullOrBlank()) {
+                            storage.updateAccountCookieSilently(
+                                otherMobile.id,
+                                outcome.updatedCookie.orEmpty(),
+                                outcome.updatedToken
+                            )
+                        }
+                        if (outcome.alive) {
+                            storage.recordBackgroundHeartbeat(otherMobile.id, ssoRenewed = outcome.ssoRenewed)
+                            storage.setAccountQueryError(otherMobile.id, null)
+                        } else if (outcome.authExpired) {
+                            val errMsg = "后台会话已过期（${outcome.channelNote}），请点击编辑/重登续期"
+                            storage.setAccountQueryError(otherMobile.id, errMsg)
+                            dispatchRemoteWebhookAsync(
+                                eventKey = "auth_expired_${otherMobile.id}",
+                                title = "${otherMobile.name.ifBlank { otherMobile.carrier.shortName }} 会话已过期",
+                                body = "$errMsg，请打开 2TS 账号页点击去重登。",
+                                cooldownMs = 6 * 3600_000L
+                            )
+                        }
+                    }
+                }
         }
     }
 
@@ -2788,6 +2814,17 @@ class FloatWindowService : Service() {
             if (isInteractive || !screenOffSlowPoll) return safeInterval
             val rawSlow = maxOf(safeInterval * 4, 120)
             return if (hasMobileAccount) rawSlow.coerceAtMost(360) else rawSlow
+        }
+
+        internal fun shouldRunScreenOffMobileKeepAlive(
+            energySavingHideWhenScreenOff: Boolean,
+            isInteractive: Boolean,
+            hasMobileAccount: Boolean,
+            nowMillis: Long,
+            lastKeepAliveMillis: Long
+        ): Boolean {
+            if (!energySavingHideWhenScreenOff || isInteractive || !hasMobileAccount) return false
+            return (nowMillis - lastKeepAliveMillis) >= 3 * 60_000L
         }
 
         internal fun clampOverlayCoordinates(

@@ -621,7 +621,7 @@ class Wave9ProtocolAndHealthTest {
             token = "",
             extraJson = """{"mobileH5Gateway":true}"""
         )
-        assertEquals("微厅App网关 · 独立保活", SessionHealthAnalyzer.analyze(h5GatewayAcc).badgeText)
+        assertEquals("微厅App网关 · 约30分钟", SessionHealthAnalyzer.analyze(h5GatewayAcc).badgeText)
         assertTrue(KeepAliveCookieInspector.inspectPresentKeys(Carrier.MOBILE, h5GatewayAcc.cookie, "", "").contains("微厅App网关 ✓"))
     }
 
@@ -808,8 +808,8 @@ class Wave9ProtocolAndHealthTest {
             extraJson = """{"mobileH5Gateway":true,"mobilePassword":"enc:123456"}"""
         )
         val info = SessionHealthAnalyzer.analyze(dualAccount)
-        assertTrue(info.isLongLived)
-        assertEquals("微厅网关 + 密码双保险", info.badgeText)
+        assertFalse(info.isLongLived)
+        assertEquals("微厅App网关 · 约30分钟", info.badgeText)
     }
 
     @Test
@@ -2586,5 +2586,161 @@ class Wave9ProtocolAndHealthTest {
         val decoded = BackupCodec.decodeBackup(raw)
         assertNotNull(decoded)
         assertEquals(advanced, decoded!!.second)
+    }
+
+    @Test
+    fun mobileSilentReauth_purgesInvalidatedSsoTokensAndPreservesMailAutoLoginCookie() {
+        val deadSso = "expired_sso_token_001"
+        val freshSso = "fresh_sso_token_002"
+        val existing = "cmccssotoken=$deadSso; jsessionid-cmcc=old_jsid; a_l=mail_30d_token"
+        val (mergedAfterDeadOnly, hasFreshDeadOnly) = com.iosflow.monitor.network.MobileSilentReauthHelper.mergeRenewedCookies(
+            existingCookie = existing,
+            domainCookies = listOf("cmccssotoken=$deadSso; jsessionid-cmcc=old_jsid"),
+            invalidatedSsoTokens = setOf(deadSso)
+        )
+        assertFalse(hasFreshDeadOnly)
+        assertFalse(mergedAfterDeadOnly.contains(deadSso))
+        assertTrue(mergedAfterDeadOnly.contains("a_l=mail_30d_token"))
+
+        val (mergedWithFresh, hasFresh) = com.iosflow.monitor.network.MobileSilentReauthHelper.mergeRenewedCookies(
+            existingCookie = existing,
+            domainCookies = listOf(
+                "cmccssotoken=$freshSso; jsessionid-cmcc=new_jsid_999",
+                "a_l=mail_30d_rotated"
+            ),
+            invalidatedSsoTokens = setOf(deadSso)
+        )
+        assertTrue(hasFresh)
+        assertFalse(mergedWithFresh.contains(deadSso))
+        assertTrue(mergedWithFresh.contains("cmccssotoken=$freshSso"))
+        assertTrue(mergedWithFresh.contains("jsessionid-cmcc=new_jsid_999"))
+        assertTrue(mergedWithFresh.contains("a_l=mail_30d_rotated"))
+    }
+
+    @Test
+    fun mobileSilentReauth_verifiesAuthenticatedPayloadAndGuardsDualSimPhoneMismatch() {
+        val loginfoOk = """{"retCode":"000000","data":{"loginValue":"13800138000"}}"""
+        val loginfoExpired = """{"retCode":"500003","retMsg":"未登录"}"""
+        assertTrue(com.iosflow.monitor.network.MobileSilentReauthHelper.isAuthenticatedMobilePayload("loginfo", loginfoOk))
+        assertTrue(com.iosflow.monitor.network.MobileSilentReauthHelper.isAuthenticatedMobilePayload("planbal", """{"retCode":"000000"}"""))
+        assertFalse(com.iosflow.monitor.network.MobileSilentReauthHelper.isAuthenticatedMobilePayload("loginfo", loginfoExpired))
+        assertFalse(com.iosflow.monitor.network.MobileSilentReauthHelper.isAuthenticatedMobilePayload("other", """{"retCode":"000000"}"""))
+
+        assertEquals(
+            "13800138000",
+            com.iosflow.monitor.network.MobileSilentReauthHelper.extractAuthenticatedPhoneFromPayload(
+                "https://shop.10086.cn/i/v1/auth/loginfo",
+                loginfoOk
+            )
+        )
+        assertEquals(
+            "13900139000",
+            com.iosflow.monitor.network.MobileSilentReauthHelper.extractAuthenticatedPhoneFromPayload(
+                "https://shop.10086.cn/i/v1/fee/planbal/13900139000?_=123",
+                """{"retCode":"000000"}"""
+            )
+        )
+
+        assertTrue(com.iosflow.monitor.network.MobileSilentReauthHelper.isSimPhoneCompatible("13800138000", "13800138000"))
+        assertTrue(com.iosflow.monitor.network.MobileSilentReauthHelper.isSimPhoneCompatible("", "13800138000"))
+        assertTrue(com.iosflow.monitor.network.MobileSilentReauthHelper.isSimPhoneCompatible("13800138000", null))
+        assertFalse(com.iosflow.monitor.network.MobileSilentReauthHelper.isSimPhoneCompatible("13800138000", "13900139000"))
+    }
+
+    @Test
+    fun floatWindowService_screenOffEnergySavingStillRunsMobileKeepAliveEvery3Minutes() {
+        val base = 1_000_000L
+        assertFalse(
+            FloatWindowService.shouldRunScreenOffMobileKeepAlive(
+                energySavingHideWhenScreenOff = true,
+                isInteractive = false,
+                hasMobileAccount = true,
+                nowMillis = base + 120_000L,
+                lastKeepAliveMillis = base
+            )
+        )
+        assertTrue(
+            FloatWindowService.shouldRunScreenOffMobileKeepAlive(
+                energySavingHideWhenScreenOff = true,
+                isInteractive = false,
+                hasMobileAccount = true,
+                nowMillis = base + 180_000L,
+                lastKeepAliveMillis = base
+            )
+        )
+        assertFalse(
+            FloatWindowService.shouldRunScreenOffMobileKeepAlive(
+                energySavingHideWhenScreenOff = true,
+                isInteractive = false,
+                hasMobileAccount = false,
+                nowMillis = base + 300_000L,
+                lastKeepAliveMillis = base
+            )
+        )
+        assertFalse(
+            FloatWindowService.shouldRunScreenOffMobileKeepAlive(
+                energySavingHideWhenScreenOff = true,
+                isInteractive = true,
+                hasMobileAccount = true,
+                nowMillis = base + 300_000L,
+                lastKeepAliveMillis = base
+            )
+        )
+    }
+
+    @Test
+    fun sessionHealthAndRenewalCounters_recognizeWebViewAndCellularSelfHealAndRejectUnauthWebSave() {
+        assertEquals(
+            "蜂窝数据免密自愈",
+            KeepAliveCookieInspector.classifyChannelLabel(Carrier.MOBILE, "Mobile shop.10086 [蜂窝免密自愈] (4项)")
+        )
+        assertTrue(FlowStorage.shouldCountSnapshotAsSsoRenewal("Mobile shop.10086 [蜂窝免密自愈] (4项)", null))
+        assertTrue(FlowStorage.shouldCountSnapshotAsSsoRenewal("Mobile shop.10086 [WebView自愈] (4项)", null))
+
+        // Unauthenticated login.10086.cn page with only anonymous jsessionid-cmcc + 139 mail a_l must NOT pass save check
+        assertFalse(
+            com.iosflow.monitor.ui.webview.hasUsableExtractedCarrierCredential(
+                carrier = Carrier.MOBILE,
+                activeUrl = "https://login.10086.cn/login.html",
+                mergedCookie = "a_l=139only; jsessionid-cmcc=anon_unauth_jsid; uuid=123",
+                capturedExtraJson = ""
+            )
+        )
+        // Authenticated H5 gateway or SSO cookie passes save check
+        assertTrue(
+            com.iosflow.monitor.ui.webview.hasUsableExtractedCarrierCredential(
+                carrier = Carrier.MOBILE,
+                activeUrl = "https://wx.10086.cn/cmcc-service/app-pages/main/marginQuery",
+                mergedCookie = "JSESSIONID=gw123; telNum=enc_tel",
+                capturedExtraJson = ""
+            )
+        )
+        assertTrue(
+            com.iosflow.monitor.ui.webview.hasUsableExtractedCarrierCredential(
+                carrier = Carrier.MOBILE,
+                activeUrl = "https://shop.10086.cn/i/?f=packremainqry",
+                mergedCookie = "cmccssotoken=sso123; jsessionid-cmcc=shop_jsid",
+                capturedExtraJson = ""
+            )
+        )
+    }
+
+    @Test
+    fun carrierWebLoginDialog_cellularOneTapUrlUsesMobileUaAndNavigatorOverride() {
+        val mailUrl = com.iosflow.monitor.network.MobileSilentReauthHelper.MAIL139_ONE_TAP_SSO_URL
+        val touchLoginUrl = "https://login.10086.cn/html/login/touch.html?channelID=12003"
+        assertTrue(com.iosflow.monitor.ui.webview.isMobileCellularOneTapUrl(mailUrl))
+        assertTrue(com.iosflow.monitor.ui.webview.isMobileCellularOneTapUrl("https://www.cmpassport.com/h5/"))
+        assertTrue(
+            com.iosflow.monitor.ui.webview.resolveCarrierWebLoginUserAgent(Carrier.MOBILE, mailUrl)
+                .contains("Mobile Safari")
+        )
+        assertTrue(
+            com.iosflow.monitor.ui.webview.resolveCarrierWebLoginUserAgent(Carrier.MOBILE, touchLoginUrl)
+                .contains("Mobile Safari")
+        )
+        val navJs = com.iosflow.monitor.network.MobileSilentReauthHelper.buildCellularNavigatorOverrideJs(true)
+        assertTrue(navJs.contains("cellular"))
+        assertEquals("", com.iosflow.monitor.network.MobileSilentReauthHelper.buildCellularNavigatorOverrideJs(false))
     }
 }

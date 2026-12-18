@@ -114,6 +114,9 @@ class FlowStorage private constructor(context: Context) {
     init {
         com.iosflow.monitor.network.MobileSilentReauthHelper.init(context.applicationContext)
         loadFromPrefs()
+        runCatching {
+            com.iosflow.monitor.service.KeepAliveScheduler.ensureScheduled(context.applicationContext)
+        }
     }
 
     private fun applyRuntimeSettingsPolicies(s: MonitorSettings) {
@@ -1763,6 +1766,8 @@ class FlowStorage private constructor(context: Context) {
 
         fun shouldCountSnapshotAsSsoRenewal(rawSummary: String, updatedCookie: String?): Boolean {
             return rawSummary.contains("[SSO续期]") ||
+                rawSummary.contains("[WebView自愈]") ||
+                rawSummary.contains("[蜂窝免密自愈]") ||
                 (rawSummary.contains("App长效") && !updatedCookie.isNullOrBlank())
         }
 
@@ -1830,7 +1835,7 @@ class FlowStorage private constructor(context: Context) {
             val cleanCookie = updatedCookieRaw?.trim().orEmpty()
             val cleanToken = updatedTokenRaw?.trim().orEmpty()
             val nextCookie = cleanCookie.ifBlank { existing.cookie }
-            val appSuffix = if (existing.token.contains("#")) {
+            val appSuffix = if (existing.carrier == Carrier.UNICOM && existing.token.contains("#")) {
                 existing.token.substringAfter("#").trim()
             } else {
                 ""
@@ -1884,7 +1889,8 @@ class FlowStorage private constructor(context: Context) {
             "mobilePassword", "telecomPassword", "password",
             "token_online", "token", "provinceCode", "cityCode", "v2",
             "deviceId", "cmccLoginPath", "cmccUserAgent",
-            "mobileH5Gateway", "mobileH5Xk"
+            "mobileH5Gateway", "mobileH5Xk",
+            "cmccAppDirect", "cmccAppDeviceId"
         )
 
         fun mergePreservedCredentialsJson(oldExtraJson: String, newExtraJson: String): String {
@@ -1897,6 +1903,7 @@ class FlowStorage private constructor(context: Context) {
             val newObj = runCatching { JSONObject(cleanNew) }.getOrNull() ?: return newExtraJson
             val isSwitchingAwayFromH5Gateway = newObj.has("deviceId") ||
                 newObj.has("cmccLoginPath") ||
+                newObj.optBoolean("cmccAppDirect", false) ||
                 (newObj.has("mobileH5Gateway") && !newObj.optBoolean("mobileH5Gateway", false))
             var modified = false
             for (key in PRESERVED_EXTRA_KEYS) {
@@ -1904,7 +1911,7 @@ class FlowStorage private constructor(context: Context) {
                     continue
                 }
                 if (!newObj.has(key) && oldObj.has(key)) {
-                    if (key == "v2" || key == "mobileH5Gateway") {
+                    if (key == "v2" || key == "mobileH5Gateway" || key == "cmccAppDirect") {
                         newObj.put(key, oldObj.optBoolean(key, false))
                         modified = true
                     } else {

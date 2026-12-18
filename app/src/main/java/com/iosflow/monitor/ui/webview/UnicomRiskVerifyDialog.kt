@@ -45,7 +45,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.iosflow.monitor.model.Carrier
 import com.iosflow.monitor.model.UnicomRiskChallenge
+import com.iosflow.monitor.network.CmccAppDirectAuth
+import com.iosflow.monitor.network.CmccCaptchaLocalProxy
 import com.iosflow.monitor.ui.theme.ConfigureEdgeToEdgeDialogWindow
 import com.iosflow.monitor.ui.theme.LocalLiquidColors
 import com.iosflow.monitor.ui.theme.rememberAdaptiveBottomOrImeInset
@@ -107,7 +110,18 @@ fun UnicomRiskVerifyDialog(
         )
     }
 
-    DisposableEffect(Unit) {
+    val isCmccSlider = challenge.carrier == Carrier.MOBILE || challenge.action == "cmcc_app_login_214100"
+    val cmccProxy = remember(challenge.verificationId, isCmccSlider, isDark) {
+        if (isCmccSlider) {
+            val ctxObj = runCatching { JSONObject(challenge.contextJson) }.getOrNull()
+            val appId = ctxObj?.optString("appId", "").orEmpty().ifBlank { CmccAppDirectAuth.LOGIN_CAPTCHA_APP_ID }
+            CmccCaptchaLocalProxy(appId = appId, isDark = isDark)
+        } else {
+            null
+        }
+    }
+
+    DisposableEffect(challenge.verificationId) {
         onDispose {
             bridge.isDisposed = true
             mainHandler.removeCallbacksAndMessages(null)
@@ -117,6 +131,7 @@ fun UnicomRiskVerifyDialog(
                 destroy()
             }
             webViewRef = null
+            cmccProxy?.close()
         }
     }
 
@@ -127,7 +142,7 @@ fun UnicomRiskVerifyDialog(
         JSONObject.quote(challenge.url)
     }
 
-    val wrapperHtml = remember(challenge.verificationId, safeUrlJson, safeContextJson) {
+    val unicomWrapperHtml = remember(challenge.verificationId, safeUrlJson, safeContextJson) {
         """
         <!DOCTYPE html>
         <html>
@@ -213,7 +228,7 @@ fun UnicomRiskVerifyDialog(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "联通官方身份验证",
+                        text = if (isCmccSlider) "中国移动官方滑块验证" else "联通官方身份验证",
                         color = titleColor,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -221,11 +236,28 @@ fun UnicomRiskVerifyDialog(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "请手动完成联通官方安全验证后自动继续登录",
+                        text = if (isCmccSlider) {
+                            "请手动拖动官方滑块，通过后自动完成长效登录"
+                        } else {
+                            "请手动完成联通官方安全验证后自动继续登录"
+                        },
                         color = subColor,
                         fontSize = 11.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (isCmccSlider && cmccProxy != null) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "刷新",
+                        color = Color(0xFF007AFF),
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { webViewRef?.loadUrl(cmccProxy.entryUrl) }
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
                     )
                 }
             }
@@ -273,13 +305,17 @@ fun UnicomRiskVerifyDialog(
                                     return scheme != "http" && scheme != "https"
                                 }
                             }
-                            loadDataWithBaseURL(
-                                "$VERIFY_ORIGIN/",
-                                wrapperHtml,
-                                "text/html",
-                                "UTF-8",
-                                null
-                            )
+                            if (isCmccSlider && cmccProxy != null) {
+                                loadUrl(cmccProxy.entryUrl)
+                            } else {
+                                loadDataWithBaseURL(
+                                    "$VERIFY_ORIGIN/",
+                                    unicomWrapperHtml,
+                                    "text/html",
+                                    "UTF-8",
+                                    null
+                                )
+                            }
                         }
                     }
                 )

@@ -474,8 +474,8 @@ class CarrierProtocolTest {
         assertEquals(null, MobileClient.tryParseCmccAutoLoginEnvelope(account.token))
 
         val health = SessionHealthAnalyzer.analyze(account)
-        assertTrue(health.isLongLived)
-        assertEquals("微厅App网关 · 独立保活", health.badgeText)
+        org.junit.Assert.assertFalse(health.isLongLived)
+        assertEquals("微厅App网关 · 约30分钟", health.badgeText)
 
         val keys = KeepAliveCookieInspector.inspectPresentKeys(
             account.carrier, account.cookie, account.token, account.extraJson

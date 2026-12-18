@@ -32,14 +32,20 @@ object KeepAliveCookieInspector {
 
         when (carrier) {
             Carrier.MOBILE -> {
-                if (MobileClient.tryParseCmccAutoLoginEnvelope(cleanToken) != null) {
+                val hasDirectRefresh = CmccAppDirectAuth.tryParseRefreshToken(cleanToken) != null
+                if (hasDirectRefresh) {
+                    keys += "refreshToken ✓"
+                }
+                if (!hasDirectRefresh && MobileClient.tryParseCmccAutoLoginEnvelope(cleanToken) != null) {
                     keys += "autoLogin信封 ✓"
                 }
-                if (extraObj?.optBoolean("mobileH5Gateway", false) == true ||
-                    (cleanCookie.contains("JSESSIONID=", ignoreCase = false) &&
-                        cleanCookie.contains("telNum=", ignoreCase = false) &&
-                        !cleanCookie.contains("jsessionid-cmcc", ignoreCase = true) &&
-                        MobileClient.tryParseCmccAutoLoginEnvelope(cleanToken) == null)
+                if (!hasDirectRefresh && (
+                    extraObj?.optBoolean("mobileH5Gateway", false) == true ||
+                        (cleanCookie.contains("JSESSIONID=", ignoreCase = false) &&
+                            cleanCookie.contains("telNum=", ignoreCase = false) &&
+                            !cleanCookie.contains("jsessionid-cmcc", ignoreCase = true) &&
+                            MobileClient.tryParseCmccAutoLoginEnvelope(cleanToken) == null)
+                    )
                 ) {
                     keys += "微厅App网关 ✓"
                 }
@@ -110,10 +116,12 @@ object KeepAliveCookieInspector {
 
     fun classifyChannelLabel(carrier: Carrier, rawSummary: String): String {
         return when {
+            rawSummary.contains("[蜂窝免密自愈]") || rawSummary.contains("蜂窝免密") -> "蜂窝数据免密自愈"
             rawSummary.contains("[WebView自愈]") -> "WebView 无感自愈"
             rawSummary.contains("[SSO续期]") -> "SSO 静默续期"
             rawSummary.contains("微厅App网关") -> "微厅App网关 (h.app.coc)"
             rawSummary.contains("[微厅72h]") -> "wx.10086 微厅72h"
+            rawSummary.contains("App长效直连") -> "移动 App 免抓包长效"
             rawSummary.contains("App长效") -> "移动 App autoLogin"
             rawSummary.contains("shop.10086") -> "shop.10086 直连"
             carrier == Carrier.UNICOM -> "联通长效通道"

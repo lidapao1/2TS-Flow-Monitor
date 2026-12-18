@@ -145,6 +145,8 @@ object MobileClient {
     )
 
     private val lastSsoKeepAliveAt = ConcurrentHashMap<String, Long>()
+    private val lastH5GatewayKeepAliveAt = ConcurrentHashMap<String, Long>()
+    private const val H5_GATEWAY_KEEP_ALIVE_INTERVAL_MS = 4 * 60_000L
     private val shopMetaCache = ConcurrentHashMap<String, CachedShopMeta>()
     private val cmccAppSessionCache = ConcurrentHashMap<String, String>()
     private val cmccAppInvalidatedCookies = ConcurrentHashMap<String, String>()
@@ -177,6 +179,7 @@ object MobileClient {
             cmccAppMetaCache.remove(accountId)
             shopMetaCache.remove(accountId)
             lastSsoKeepAliveAt.remove(accountId)
+            lastH5GatewayKeepAliveAt.remove(accountId)
         }
         val cleanPhone = phone.trim()
         if (cleanPhone.isNotEmpty()) {
@@ -184,6 +187,7 @@ object MobileClient {
             cmccAppDeadStreakByPhone.remove(cleanPhone)
             cmccAppLastMintMillisByPhone.remove(cleanPhone)
         }
+        CmccAppDirectAuth.invalidateAccountCache(accountId, cleanPhone)
     }
 
     suspend fun queryFlow(account: CarrierAccount): QueryResult = withContext(Dispatchers.IO) {
@@ -210,7 +214,8 @@ object MobileClient {
         val updatedCookie: String?,
         val ssoRenewed: Boolean,
         val channelNote: String = "",
-        val authExpired: Boolean = false
+        val authExpired: Boolean = false,
+        val updatedToken: String? = null
     )
 
     suspend fun keepAliveCookieOnly(account: CarrierAccount): String? =
@@ -220,6 +225,9 @@ object MobileClient {
         if (account.carrier != Carrier.MOBILE) return@withContext KeepAlivePingOutcome(false, null, false)
         val rawToken = account.token.trim()
         if (rawToken.isNotBlank()) {
+            CmccAppDirectAuth.tryParseRefreshToken(rawToken)?.let { refreshCtx ->
+                return@withContext CmccAppDirectAuth.keepAliveViaRefreshToken(account, refreshCtx)
+            }
             tryParseCmccAutoLoginEnvelope(rawToken)?.let { env ->
                 val res = queryViaCmccAppEnvelope(account, env, isNativeCookieOnly = false)
                 return@withContext when (res) {
@@ -252,6 +260,18 @@ object MobileClient {
                 return@withContext h5Outcome
             }
             val cleanedH5 = stripH5GatewayDeadCookies(account.cookie)
+            val silentRes = MobileSilentReauthHelper.silentRenew(account.copy(cookie = cleanedH5))
+            if (silentRes.ok) {
+                val merged = mergeRawCookieStrings(cleanedH5, silentRes.cookie)
+                lastSsoKeepAliveAt[account.id] = System.currentTimeMillis()
+                MobileSilentReauthHelper.syncCookiesToWebView(merged)
+                return@withContext KeepAlivePingOutcome(
+                    alive = true,
+                    updatedCookie = diffCookie(account.cookie, merged),
+                    ssoRenewed = true,
+                    channelNote = if (silentRes.viaCellularGateway) "微厅过期·蜂窝免密自愈" else "微厅过期·WebView自愈"
+                )
+            }
             if (extractSavedMobilePassword(account).isNotBlank()) {
                 val pwdCookie = attemptSavedPasswordRelogin(
                     account.copy(cookie = cleanedH5),
@@ -273,6 +293,19 @@ object MobileClient {
         }
         val initialCookie = account.cookie.trim()
         if (initialCookie.isBlank()) {
+            if (account.phone.trim().length == 11) {
+                val silentRes = MobileSilentReauthHelper.silentRenew(account)
+                if (silentRes.ok && silentRes.cookie.isNotBlank()) {
+                    lastSsoKeepAliveAt[account.id] = System.currentTimeMillis()
+                    MobileSilentReauthHelper.syncCookiesToWebView(silentRes.cookie)
+                    return@withContext KeepAlivePingOutcome(
+                        alive = true,
+                        updatedCookie = silentRes.cookie,
+                        ssoRenewed = true,
+                        channelNote = if (silentRes.viaCellularGateway) "蜂窝免密自愈" else "WebView自愈"
+                    )
+                }
+            }
             val pwdCookie = attemptSavedPasswordRelogin(account, "", StringBuilder())
             return@withContext if (pwdCookie != null) {
                 lastSsoKeepAliveAt[account.id] = System.currentTimeMillis()
@@ -355,7 +388,7 @@ object MobileClient {
                 alive = true,
                 updatedCookie = diffCookie(initialCookie, merged),
                 ssoRenewed = true,
-                channelNote = "WebView自愈"
+                channelNote = if (silentRes.viaCellularGateway) "蜂窝免密自愈" else "WebView自愈"
             )
         }
         val pwdCookie = attemptSavedPasswordRelogin(account, workingCookie, StringBuilder())
@@ -421,7 +454,8 @@ object MobileClient {
     private data class RenewAttemptOutcome(
         val cookie: String?,
         val bundleJson: String = "",
-        val viaWebView: Boolean = false
+        val viaWebView: Boolean = false,
+        val viaCellularGateway: Boolean = false
     )
 
     private suspend fun attemptSsoThenSilentWebView(
@@ -429,17 +463,24 @@ object MobileClient {
         currentCookie: String,
         diagnostics: StringBuilder
     ): RenewAttemptOutcome {
-        val ssoRes = refreshShopSessionViaSso(currentCookie)
-        diagnostics.appendLine("shop.sso(${ssoRes.ok}): ${ssoRes.diagnostic}")
-        if (ssoRes.ok) {
-            MobileSilentReauthHelper.syncCookiesToWebView(ssoRes.cookie)
-            return RenewAttemptOutcome(ssoRes.cookie, "", viaWebView = false)
+        if (currentCookie.contains("cmccssotoken", ignoreCase = true)) {
+            val ssoRes = refreshShopSessionViaSso(currentCookie)
+            diagnostics.appendLine("shop.sso(${ssoRes.ok}): ${ssoRes.diagnostic}")
+            if (ssoRes.ok) {
+                MobileSilentReauthHelper.syncCookiesToWebView(ssoRes.cookie)
+                return RenewAttemptOutcome(ssoRes.cookie, "", viaWebView = false)
+            }
         }
         val silentRes = MobileSilentReauthHelper.silentRenew(account.copy(cookie = currentCookie))
         diagnostics.appendLine("shop.silentWebView(${silentRes.ok}): ${silentRes.diagnostic}")
         if (silentRes.ok) {
             val merged = mergeRawCookieStrings(currentCookie, silentRes.cookie)
-            return RenewAttemptOutcome(merged, silentRes.capturedBundleJson, viaWebView = true)
+            return RenewAttemptOutcome(
+                cookie = merged,
+                bundleJson = silentRes.capturedBundleJson,
+                viaWebView = true,
+                viaCellularGateway = silentRes.viaCellularGateway
+            )
         }
         val pwdCookie = attemptSavedPasswordRelogin(account, currentCookie, diagnostics)
         if (pwdCookie != null) {
@@ -454,9 +495,13 @@ object MobileClient {
         val rawToken = account.token.trim()
         var silentBundleJson = ""
         var phone = resolvePhone(account.phone, currentCookie, rawToken)
+        var h5GatewayExpiredError: QueryResult.Error? = null
 
-        // Priority for China Mobile App 12.5 long-lived autoLogin envelope
+        // Priority for China Mobile App 12.5.6 direct SMS refreshToken & autoLogin envelope
         if (rawToken.isNotBlank()) {
+            CmccAppDirectAuth.tryParseRefreshToken(rawToken)?.let { refreshCtx ->
+                return CmccAppDirectAuth.queryViaRefreshToken(account, refreshCtx)
+            }
             tryParseCmccAutoLoginEnvelope(rawToken)?.let { envelopeJson ->
                 return queryViaCmccAppEnvelope(account, envelopeJson, isNativeCookieOnly = false)
             }
@@ -467,13 +512,8 @@ object MobileClient {
             if (h5Result !is QueryResult.Error || !h5Result.authExpired) {
                 return h5Result
             }
-            val cleanedCookie = stripH5GatewayDeadCookies(currentCookie)
-            val canFallbackToSso = cleanedCookie.contains("cmccssotoken", ignoreCase = true) ||
-                extractSavedMobilePassword(account).isNotBlank()
-            if (!canFallbackToSso) {
-                return h5Result
-            }
-            currentCookie = cleanedCookie
+            h5GatewayExpiredError = h5Result
+            currentCookie = stripH5GatewayDeadCookies(currentCookie)
         }
         val extractedNativeCookie = tryExtractCmccNativeAppCookie(currentCookie)
             ?: tryExtractCmccNativeAppCookie(rawToken)
@@ -486,23 +526,47 @@ object MobileClient {
             )
         }
 
-        if (currentCookie.isBlank() && rawToken.isBlank()) {
-            if (account.extraJson.isNotBlank()) {
-                parseCapturedExtraJson(account, account.extraJson, updatedCookie = null)?.let {
-                    return QueryResult.Success(it)
-                }
-            }
-            return QueryResult.Error(
-                message = "未配置移动 Cookie 或 Token，请先使用 App 直连或导入凭证",
-                authExpired = true
-            )
-        }
-
         val diagnostics = StringBuilder()
         var sawAuthFailure = false
         var attemptedSsoRefresh = false
         var usedSsoRenew = false
         var usedWebViewHeal = false
+        var usedCellularHeal = false
+
+        if (currentCookie.isBlank() && rawToken.isBlank()) {
+            if (h5GatewayExpiredError != null || phone.length == 11) {
+                attemptedSsoRefresh = true
+                val attempt = attemptSsoThenSilentWebView(account, currentCookie, diagnostics)
+                if (attempt.bundleJson.isNotBlank()) silentBundleJson = attempt.bundleJson
+                if (!attempt.cookie.isNullOrBlank()) {
+                    currentCookie = attempt.cookie
+                    when {
+                        attempt.viaCellularGateway -> usedCellularHeal = true
+                        attempt.viaWebView -> usedWebViewHeal = true
+                        else -> usedSsoRenew = true
+                    }
+                    lastSsoKeepAliveAt[account.id] = System.currentTimeMillis()
+                }
+            }
+            if (currentCookie.isBlank() && silentBundleJson.isBlank()) {
+                h5GatewayExpiredError?.let { prevErr ->
+                    val combinedDiag = buildString {
+                        if (prevErr.rawDiagnostic.isNotBlank()) appendLine(prevErr.rawDiagnostic)
+                        append(diagnostics.toString().trim())
+                    }.trim()
+                    return prevErr.copy(rawDiagnostic = combinedDiag)
+                }
+                if (account.extraJson.isNotBlank()) {
+                    parseCapturedExtraJson(account, account.extraJson, updatedCookie = null)?.let {
+                        return QueryResult.Success(it)
+                    }
+                }
+                return QueryResult.Error(
+                    message = "未配置移动 Cookie 或 Token，请先使用 App 直连或导入凭证",
+                    authExpired = true
+                )
+            }
+        }
 
         // 0) Proactive 6-minute SSO keep-alive: touch login.10086.cn before idle timeout hits
         if (currentCookie.isNotBlank() && currentCookie.contains("cmccssotoken", ignoreCase = true)) {
@@ -545,7 +609,11 @@ object MobileClient {
                     val renewedCookie = attempt.cookie
                     if (attempt.bundleJson.isNotBlank()) silentBundleJson = attempt.bundleJson
                     if (renewedCookie != null) {
-                        if (attempt.viaWebView) usedWebViewHeal = true else usedSsoRenew = true
+                        when {
+                            attempt.viaCellularGateway -> usedCellularHeal = true
+                            attempt.viaWebView -> usedWebViewHeal = true
+                            else -> usedSsoRenew = true
+                        }
                         currentCookie = renewedCookie
                         lastSsoKeepAliveAt[account.id] = System.currentTimeMillis()
                         sawAuthFailure = false
@@ -569,7 +637,7 @@ object MobileClient {
                     diagnostics.appendLine("shop.silentWebView.fallback(${silentRes.ok}): ${silentRes.diagnostic}")
                     if (silentRes.capturedBundleJson.isNotBlank()) silentBundleJson = silentRes.capturedBundleJson
                     val resolvedFallbackCookie = if (silentRes.ok) {
-                        usedWebViewHeal = true
+                        if (silentRes.viaCellularGateway) usedCellularHeal = true else usedWebViewHeal = true
                         mergeRawCookieStrings(currentCookie, silentRes.cookie)
                     } else {
                         attemptSavedPasswordRelogin(account, currentCookie, diagnostics)?.also {
@@ -632,7 +700,11 @@ object MobileClient {
                 val renewedCookie = attempt.cookie
                 if (attempt.bundleJson.isNotBlank()) silentBundleJson = attempt.bundleJson
                 if (renewedCookie != null) {
-                    if (attempt.viaWebView) usedWebViewHeal = true else usedSsoRenew = true
+                    when {
+                        attempt.viaCellularGateway -> usedCellularHeal = true
+                        attempt.viaWebView -> usedWebViewHeal = true
+                        else -> usedSsoRenew = true
+                    }
                     currentCookie = renewedCookie
                     lastSsoKeepAliveAt[account.id] = System.currentTimeMillis()
                     shopPlanBalOutcome = executeMobileGet(
@@ -793,6 +865,7 @@ object MobileClient {
                 if (parsed.hasData()) {
                     MobileSilentReauthHelper.syncCookiesToWebView(currentCookie)
                     val channelTag = when {
+                        usedCellularHeal -> " [蜂窝免密自愈]"
                         usedWebViewHeal -> " [WebView自愈]"
                         usedSsoRenew -> " [SSO续期]"
                         else -> ""
@@ -1514,6 +1587,17 @@ object MobileClient {
         }
     }
 
+    internal fun parseShopBalanceTextInternal(node: Any?): String = parseShopBalanceText(node)
+
+    internal fun parseCmccUserPlanNameInternal(rspBody: JSONObject): String = parseCmccUserPlanName(rspBody)
+
+    internal fun parseShopPointsTextInternal(node: Any?): String = parseShopPointsText(node)
+
+    internal fun extractUserPlanFallbackInternal(uBody: JSONObject): String {
+        val userInfo = uBody.optJSONObject("userInfo") ?: uBody
+        return extractShopPackageName(userInfo).ifBlank { extractPackageNameFromJson(userInfo) }
+    }
+
     internal fun parseCmccBalanceTextForTest(rspBody: JSONObject): String = parseShopBalanceText(rspBody)
 
     private fun parseCmccUserPlanName(rspBody: JSONObject): String {
@@ -2086,7 +2170,7 @@ object MobileClient {
         return trimmed
     }
 
-    private fun diffCookie(oldCookie: String, newCookie: String): String? {
+    internal fun diffCookie(oldCookie: String, newCookie: String): String? {
         val oldTrim = oldCookie.trim()
         val newTrim = newCookie.trim()
         return if (newTrim.isNotBlank() && newTrim != oldTrim) newTrim else null
@@ -2096,7 +2180,7 @@ object MobileClient {
 
     // region Multi-schema China Mobile JSON parser
 
-    private data class ParsedMobileData(
+    internal data class ParsedMobileData(
         val packageName: String,
         val items: List<SubPackageItem>,
         val summaryUsedMb: Double,
@@ -3125,6 +3209,19 @@ object MobileClient {
         )
     }
 
+    internal fun extractMobileFlowFromJsonInternal(root: JSONObject): ParsedMobileData =
+        extractMobileFlowFromJson(root)
+
+    internal fun buildSnapshotInternal(
+        accountId: String,
+        parsed: ParsedMobileData,
+        updatedCookie: String?,
+        rawSummary: String
+    ): FlowSnapshot = buildSnapshot(accountId, parsed, updatedCookie, rawSummary)
+
+    internal fun parseCmccAppPlanRemainRowsInternal(rspBody: JSONObject, out: MutableList<SubPackageItem>): Double =
+        parseCmccAppPlanRemainRows(rspBody, out)
+
     internal fun parseCmccAppPlanRemainRowsForTest(rspBody: JSONObject, out: MutableList<SubPackageItem>): Double =
         parseCmccAppPlanRemainRows(rspBody, out)
 
@@ -3543,8 +3640,55 @@ object MobileClient {
                     } else if (code == "420000") {
                         CmccAutoLoginResult.AuthRejected("420000 该号码已在其他设备登录，官方App与本工具互斥下线")
                     } else if (code == "213245") {
+                        // Captured uamrandcodelogin envelopes embed a timestamp inside RSA reqBody.cellNum that ages out after days;
+                        // try re-encrypting cellNum + sysTime once before declaring the ticket dead.
+                        val refreshedEnv = if (tel.length == 11 && loginPath.contains("uamrandcodelogin", ignoreCase = true)) {
+                            runCatching {
+                                val clone = JSONObject(envelopeJson)
+                                val rb = clone.optJSONObject("reqBody")
+                                if (rb != null && !rb.has("__cellRefreshed")) {
+                                    rb.put("cellNum", CmccAppDirectAuth.encryptPhone(tel))
+                                    rb.put("sysTime", (System.currentTimeMillis() / 1000L).toString())
+                                    clone.toString()
+                                } else null
+                            }.getOrNull()
+                        } else null
+                        if (refreshedEnv != null && refreshedEnv != envelopeJson && !envelopeJson.contains("__cellRefreshed")) {
+                            val markedCheck = runCatching {
+                                val c2 = JSONObject(refreshedEnv)
+                                val encRetryBody = cmccAesEncrypt(c2.toString(), CMCC_LOGIN_REQ_KEY, CMCC_LOGIN_IV)
+                                val retrySid = java.util.UUID.randomUUID().toString()
+                                val retryHeaders = buildCmccSignedHeaders(
+                                    host = CMCC_APP_LOGIN_HOST,
+                                    path = loginPath,
+                                    envelopeStr = c2.toString(),
+                                    xk = xk,
+                                    sid = retrySid,
+                                    qen = "14",
+                                    userAgent = userAgent
+                                )
+                                val retryReq = Request.Builder()
+                                    .url("https://$CMCC_APP_LOGIN_HOST$loginPath")
+                                    .post(encRetryBody.toRequestBody(CMCC_APP_MEDIA_TYPE))
+                                    .header("Cookie", "JSESSIONID=$retrySid")
+                                retryHeaders.forEach { (k, v) -> retryReq.header(k, v) }
+                                cmccAppHttpClient.newCall(retryReq.build()).execute().use { r2 ->
+                                    val r2Plain = cmccAesDecrypt(r2.body?.string().orEmpty(), CMCC_LOGIN_RESP_KEY, CMCC_LOGIN_IV) ?: "{}"
+                                    diagnostics.appendLine("cmcc_app.autoLogin.reEncryptCell(${r2.code}): ${r2Plain.take(200)}")
+                                    val r2Json = runCatching { JSONObject(r2Plain) }.getOrNull()
+                                    if (r2Json?.optString("retCode") == "000000") {
+                                        extractCmccAppSessionCookie(r2.headers("Set-Cookie")).takeIf { it.isNotBlank() }
+                                    } else null
+                                }
+                            }.getOrNull()
+                            if (!markedCheck.isNullOrBlank()) {
+                                cmccAppRiskBlockedUntil.remove(tel)
+                                if (tel.isNotBlank()) cmccAppLastMintMillisByPhone[tel] = System.currentTimeMillis()
+                                return CmccAutoLoginResult.Success(markedCheck)
+                            }
+                        }
                         recordCmccRiskBlock(tel, code)
-                        CmccAutoLoginResult.AuthRejected("213245 App登录票据已失效，请重新抓包更新")
+                        CmccAutoLoginResult.AuthRejected("213245 App登录票据已失效，请重新获取验证码或抓包更新")
                     } else if (code == "214100" || code == "214103") {
                         recordCmccRiskBlock(tel, code)
                         CmccAutoLoginResult.RateLimited("$code 触发官方安全风控，已暂停自动续期避免触发人脸校验")
@@ -3707,15 +3851,8 @@ object MobileClient {
     }
 
     private fun extractCmccAppSessionCookie(setCookies: List<String>): String {
-        val combined = setCookies.joinToString("; ")
-        val parts = mutableListOf<String>()
-        for (key in listOf("JSESSIONID", "UID", "ticketID")) {
-            val m = Regex("$key=([^;,\\s]+)").find(combined)
-            if (m != null) {
-                parts += "$key=${m.groupValues[1]}"
-            }
-        }
-        return parts.joinToString("; ")
+        val merged = CmccAppDirectAuth.mergeAppCookie("", setCookies)
+        return if (merged.contains("JSESSIONID=")) merged else ""
     }
 
     private fun cmccMd5(text: String): String {
@@ -3988,6 +4125,29 @@ object MobileClient {
         val prov = extraObj?.optString("provinceCode", "").orEmpty().trim().ifBlank { "100" }
         val city = extraObj?.optString("cityCode", "").orEmpty().trim().ifBlank { "0000" }
         var sessionCookie = account.cookie.trim()
+
+        val nowTouch = System.currentTimeMillis()
+        val lastH5Touch = lastH5GatewayKeepAliveAt[account.id] ?: 0L
+        if (nowTouch - lastH5Touch >= H5_GATEWAY_KEEP_ALIVE_INTERVAL_MS) {
+            if (sessionCookie.contains("UID=") && sessionCookie.contains("ticketID=")) {
+                runCatching {
+                    val appEnvJson = JSONObject(defaultCmccAppEnvelopeJson(phone))
+                    val appXk = appEnvJson.optString("xk", "")
+                    val bizEnv = appEnvJson.put("reqBody", JSONObject().put("cellNum", phone)).toString()
+                    val refreshRes = executeCmccAppRefreshSession(bizEnv, appXk, sessionCookie, CMCC_APP_UA, diagnostics)
+                    if (refreshRes.ok && refreshRes.updatedCookie.isNotBlank()) {
+                        sessionCookie = refreshRes.updatedCookie
+                    }
+                }
+            }
+            val localRes = executeCmccH5BizQuery(CMCC_H5_PATH_LOCAL, phone, xk, prov, city, sessionCookie, diagnostics)
+            if (localRes.updatedCookie.isNotBlank()) {
+                sessionCookie = localRes.updatedCookie
+            }
+            if (localRes.ok) {
+                lastH5GatewayKeepAliveAt[account.id] = nowTouch
+            }
+        }
 
         val flowRes = executeCmccH5BizQuery(CMCC_H5_PATH_FLOW, phone, xk, prov, city, sessionCookie, diagnostics)
         if (flowRes.updatedCookie.isNotBlank()) {

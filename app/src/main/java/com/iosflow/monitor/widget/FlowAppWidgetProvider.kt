@@ -43,7 +43,7 @@ class FlowAppWidgetProvider : AppWidgetProvider() {
                     val storage = FlowStorage.getInstance(appContext)
                     val acc = storage.activeAccount
                     if (acc != null) {
-                        when (val res = withTimeoutOrNull(8_500L) { MultiCarrierRepository.queryFlow(acc) }) {
+                        when (val res = withTimeoutOrNull(24_000L) { MultiCarrierRepository.queryFlow(acc) }) {
                             is QueryResult.Success -> {
                                 storage.recordSnapshot(res.snapshot)
                                 storage.setAccountQueryError(acc.id, null)
@@ -80,7 +80,7 @@ class FlowAppWidgetProvider : AppWidgetProvider() {
                     val pendingResult = goAsync()
                     CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                         try {
-                            when (val res = withTimeoutOrNull(8_500L) { MultiCarrierRepository.queryFlow(next) }) {
+                            when (val res = withTimeoutOrNull(24_000L) { MultiCarrierRepository.queryFlow(next) }) {
                                 is QueryResult.Success -> {
                                     storage.recordSnapshot(res.snapshot)
                                     storage.setAccountQueryError(next.id, null)

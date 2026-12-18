@@ -52,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -60,13 +61,16 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.iosflow.monitor.model.Carrier
+import com.iosflow.monitor.network.CellularNetworkHelper
+import com.iosflow.monitor.network.MobileSilentReauthHelper
 import com.iosflow.monitor.ui.theme.ConfigureEdgeToEdgeDialogWindow
 import com.iosflow.monitor.ui.theme.rememberAdaptiveBottomOrImeInset
 import com.iosflow.monitor.ui.theme.rememberAdaptiveTopInset
 
 private data class QuickCarrierUrl(
     val label: String,
-    val url: String
+    val url: String,
+    val key: String = ""
 )
 
 private fun quickUrlsFor(carrier: Carrier): List<QuickCarrierUrl> = when (carrier) {
@@ -88,13 +92,15 @@ private fun quickUrlsFor(carrier: Carrier): List<QuickCarrierUrl> = when (carrie
     Carrier.MOBILE -> listOf(
         QuickCarrierUrl(
             "微厅余量(推荐)",
-            "https://wx.10086.cn/cmcc-service/app-pages/main/marginQuery?customize_path_param=72&channelId=P00000140433&yx=1615445004"
+            "https://wx.10086.cn/cmcc-service/app-pages/main/marginQuery?customize_path_param=72&channelId=P00000140433&yx=1615445004",
+            key = "h5_gateway"
         ),
         QuickCarrierUrl(
             "网厅短信登录",
-            "https://login.10086.cn/html/login/touch.html?channelID=12003&backUrl=https://shop.10086.cn/i/?f=packremainqry"
+            "https://login.10086.cn/html/login/touch.html?channelID=12003&backUrl=https://shop.10086.cn/i/?f=packremainqry",
+            key = "web_sms"
         ),
-        QuickCarrierUrl("套餐余量", "https://shop.10086.cn/i/?f=packremainqry")
+        QuickCarrierUrl("套餐余量", "https://shop.10086.cn/i/?f=packremainqry", key = "shop_pack")
     )
 }
 
@@ -261,16 +267,22 @@ private const val JS_SCAN_PHONE = """
 fun CarrierWebLoginDialog(
     carrier: Carrier,
     initialPhone: String = "",
+    initialUrlKey: String = "",
     onDismiss: () -> Unit,
     onExtracted: (cookie: String, extraJson: String, detectedPhone: String) -> Unit
 ) {
+    val context = LocalContext.current
     val isDark = LocalLiquidColors.current.isDark
     val iosBlue = if (isDark) Color(0xFF0A84FF) else Color(0xFF007AFF)
     val quickUrls = remember(carrier) { quickUrlsFor(carrier) }
+    val initialQuickItem = remember(carrier, initialUrlKey) {
+        quickUrls.firstOrNull { initialUrlKey.isNotBlank() && it.key == initialUrlKey } ?: quickUrls.first()
+    }
     val cleanInitialPhone = remember(initialPhone) { initialPhone.trim() }
     val hasValidInitialPhone = remember(cleanInitialPhone) { PHONE_PATTERN.matches(cleanInitialPhone) }
 
-    var currentUrl by remember(carrier) { mutableStateOf(quickUrls.first().url) }
+    var currentUrl by remember(carrier, initialUrlKey) { mutableStateOf(initialQuickItem.url) }
+    var cellularBound by remember { mutableStateOf(false) }
     var pageTitle by remember(carrier) { mutableStateOf(carrier.displayName) }
     var progress by remember { mutableIntStateOf(0) }
     var canGoBack by remember { mutableStateOf(false) }
@@ -425,6 +437,24 @@ fun CarrierWebLoginDialog(
         }
     }
 
+    val needsCellularGateway = remember(carrier, currentUrl) {
+        carrier == Carrier.MOBILE && isMobileCellularOneTapUrl(currentUrl)
+    }
+
+    DisposableEffect(needsCellularGateway) {
+        val session = if (needsCellularGateway) {
+            CellularNetworkHelper.acquireInteractiveCellularSession(context) { bound ->
+                mainHandler.post { cellularBound = bound }
+            }
+        } else {
+            cellularBound = false
+            null
+        }
+        onDispose {
+            session?.close()
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             isDisposed = true
@@ -536,10 +566,24 @@ fun CarrierWebLoginDialog(
                             .align(Alignment.CenterEnd)
                             .clip(RoundedCornerShape(6.dp))
                             .clickable {
-                                pendingAutoExtractRunnable?.let { mainHandler.removeCallbacks(it) }
-                                pendingAutoExtractRunnable = null
                                 CookieManager.getInstance().flush()
                                 val finalCookie = collectCarrierCookies(carrier, currentUrl)
+                                if (!hasUsableExtractedCarrierCredential(
+                                        carrier = carrier,
+                                        activeUrl = currentUrl,
+                                        mergedCookie = finalCookie,
+                                        capturedExtraJson = capturedExtraJson
+                                    )
+                                ) {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "当前页面尚未完成运营商登录，请先完成登录后再写入",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                    return@clickable
+                                }
+                                pendingAutoExtractRunnable?.let { mainHandler.removeCallbacks(it) }
+                                pendingAutoExtractRunnable = null
                                 liveCookie = finalCookie
                                 autoExtractedOnce = true
                                 val finalExtra = enrichExtractedExtraJsonForWebLogin(
@@ -598,7 +642,16 @@ fun CarrierWebLoginDialog(
                                 displayZoomControls = false
                                 javaScriptCanOpenWindowsAutomatically = true
                                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                                userAgentString = resolveCarrierWebLoginUserAgent(carrier, quickUrls.first().url)
+                                userAgentString = resolveCarrierWebLoginUserAgent(carrier, initialQuickItem.url)
+                            }
+
+                            if (carrier == Carrier.MOBILE) {
+                                cookieManager.setCookie(
+                                    "https://html5.mail.10086.cn",
+                                    "isShowAgreeIconNew=1; Domain=.mail.10086.cn; Path=/"
+                                )
+                                cookieManager.setCookie("https://html5.mail.10086.cn", "isShowAgreeIconNew=1; Path=/")
+                                cookieManager.flush()
                             }
 
                             addJavascriptInterface(bridge, "IosFlowBridge")
@@ -630,6 +683,12 @@ fun CarrierWebLoginDialog(
                                 ) {
                                     if (!url.isNullOrBlank()) currentUrl = url
                                     canGoBack = view?.canGoBack() == true
+                                    if (carrier == Carrier.MOBILE && (cellularBound || isMobileCellularOneTapUrl(url))) {
+                                        view?.evaluateJavascript(
+                                            MobileSilentReauthHelper.buildCellularNavigatorOverrideJs(true),
+                                            null
+                                        )
+                                    }
                                     view?.evaluateJavascript(JS_PASSIVE_OBSERVER, null)
                                     refreshCookiesSnapshot(url)
                                 }
@@ -637,6 +696,12 @@ fun CarrierWebLoginDialog(
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     if (!url.isNullOrBlank()) currentUrl = url
                                     canGoBack = view?.canGoBack() == true
+                                    if (carrier == Carrier.MOBILE && (cellularBound || isMobileCellularOneTapUrl(url))) {
+                                        view?.evaluateJavascript(
+                                            MobileSilentReauthHelper.buildCellularNavigatorOverrideJs(true),
+                                            null
+                                        )
+                                    }
                                     view?.evaluateJavascript(JS_PASSIVE_OBSERVER, null)
                                     view?.evaluateJavascript(JS_SCAN_PHONE, null)
                                     CookieManager.getInstance().flush()
@@ -644,7 +709,12 @@ fun CarrierWebLoginDialog(
 
                                     val pageUrl = url.orEmpty()
                                     if (carrier == Carrier.MOBILE && !autoExtractedOnce) {
-                                        if (hasValidInitialPhone &&
+                                        if (pageUrl.contains("mailList.html", ignoreCase = true) ||
+                                            pageUrl.contains("/m/main", ignoreCase = true)
+                                        ) {
+                                            view?.settings?.userAgentString = DESKTOP_CHROME_UA
+                                            view?.loadUrl(MobileSilentReauthHelper.LOGIN_SSO_URL)
+                                        } else if (hasValidInitialPhone &&
                                             pageUrl.contains("login.10086.cn", ignoreCase = true)
                                         ) {
                                             view?.evaluateJavascript(
@@ -682,7 +752,7 @@ fun CarrierWebLoginDialog(
                             }
 
                             webViewRef = this
-                            loadUrl(quickUrls.first().url)
+                            loadUrl(initialQuickItem.url)
                         }
                     }
                 )
@@ -768,8 +838,12 @@ fun CarrierWebLoginDialog(
                         }
                     }
 
-                    val hasDetectedCredential =
-                        liveCookie.isNotBlank() || capturedExtraJson.isNotBlank()
+                    val hasDetectedCredential = hasUsableExtractedCarrierCredential(
+                        carrier = carrier,
+                        activeUrl = currentUrl,
+                        mergedCookie = liveCookie,
+                        capturedExtraJson = capturedExtraJson
+                    )
                     if (hasDetectedCredential) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -801,11 +875,21 @@ internal fun isMobileH5GatewayWebUrl(url: String?): Boolean {
     return lower.contains("://wx.10086.cn") || lower.contains("://h.app.coc.10086.cn")
 }
 
+internal fun isMobileCellularOneTapUrl(url: String?): Boolean {
+    val lower = url?.trim()?.lowercase().orEmpty()
+    return lower.contains("mail.10086.cn") ||
+        lower.contains("cmpassport.com") ||
+        lower.contains("touch.10086.cn")
+}
+
 internal fun resolveCarrierWebLoginUserAgent(carrier: Carrier, targetUrl: String?): String {
     return when (carrier) {
         Carrier.MOBILE -> {
             val lower = targetUrl?.trim()?.lowercase().orEmpty()
-            if (isMobileH5GatewayWebUrl(lower) || lower.contains("touch.10086.cn")) {
+            if (isMobileH5GatewayWebUrl(lower) ||
+                isMobileCellularOneTapUrl(lower) ||
+                lower.contains("html/login/touch.html")
+            ) {
                 MOBILE_WEBVIEW_UA
             } else {
                 DESKTOP_CHROME_UA
@@ -826,6 +910,27 @@ internal fun isReadyForMobileH5GatewayAutoExtract(
         hasNonEmptyCookieValue(mergedCookie, "JSESSIONID") &&
         hasNonEmptyCookieValue(mergedCookie, "telNum") &&
         !mergedCookie.contains("jsessionid-cmcc", ignoreCase = true)
+}
+
+internal fun hasUsableExtractedCarrierCredential(
+    carrier: Carrier,
+    activeUrl: String?,
+    mergedCookie: String,
+    capturedExtraJson: String
+): Boolean {
+    if (capturedExtraJson.isNotBlank()) return true
+    if (mergedCookie.isBlank()) return false
+    if (carrier != Carrier.MOBILE) return true
+    val lowerUrl = activeUrl?.trim()?.lowercase().orEmpty()
+    val hasH5GatewayAuth = hasNonEmptyCookieValue(mergedCookie, "JSESSIONID") &&
+        hasNonEmptyCookieValue(mergedCookie, "telNum")
+    val hasWebSsoAuth = hasNonEmptyCookieValue(mergedCookie, "cmccssotoken") ||
+        mergedCookie.contains("is_login=true", ignoreCase = true)
+    if (lowerUrl.contains("login.10086.cn")) {
+        return hasWebSsoAuth || hasH5GatewayAuth
+    }
+    return hasH5GatewayAuth || hasWebSsoAuth ||
+        (lowerUrl.contains("shop.10086.cn/i/") && hasNonEmptyCookieValue(mergedCookie, "jsessionid-cmcc"))
 }
 
 internal fun orderedCookieQueryUrls(carrier: Carrier, activeUrl: String?): List<String> {

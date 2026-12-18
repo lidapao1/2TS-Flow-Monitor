@@ -68,6 +68,24 @@ object CredentialPasteParser {
         val clean = rawInput.trim()
         val phoneHint = fallbackPhone.trim()
 
+        // 0.5) Mobile 12.5.6 Direct refreshToken bundle (CMCC_REFRESH_V1:{...})
+        CmccAppDirectAuth.tryParseRefreshToken(clean)?.let { refreshCtx ->
+            val resolvedPhone = phoneHint.ifBlank { refreshCtx.phone }
+            return ParsedCredential(
+                carrier = Carrier.MOBILE,
+                authMode = AuthMode.PHONE_TOKEN,
+                phone = resolvedPhone,
+                cookie = existingCookie.trim(),
+                token = CmccAppDirectAuth.serializeRefreshToken(refreshCtx.copy(phone = resolvedPhone)),
+                appId = "",
+                extraJson = existingExtraJson.trim(),
+                isCmccEnvelope = true,
+                statusNote = "移动App免抓包长效凭证",
+                previewLabel = "移动 App 12.5.6 refreshToken 长效换票凭证" +
+                    maskPhoneForPreview(resolvedPhone).let { if (it.isNotBlank()) " ($it)" else "" }
+            )
+        }
+
         // 1) Mobile 12.5 autoLogin ciphertext / envelope (highest specificity)
         val cmccEnvPhone = MobileClient.tryExtractPhoneFromCmccEnvelope(clean)
         if (MobileClient.tryParseCmccAutoLoginEnvelope(clean) != null) {

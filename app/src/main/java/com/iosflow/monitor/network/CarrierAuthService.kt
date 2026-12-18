@@ -214,25 +214,26 @@ object CarrierAuthService {
         val cleanPhone = phone.trim()
         if (cleanPhone.length != 11 || !cleanPhone.all { it.isDigit() }) return null
         val now = System.currentTimeMillis()
+        val appDirectAt = CmccAppDirectAuth.activePendingSmsTimestamp(cleanPhone, now)
         val h5CreatedAt = mobileH5SmsSessions[cleanPhone]
             ?.takeIf { now - it.createdAt <= MOBILE_H5_SMS_SESSION_TTL_MS }
             ?.createdAt
         val webCreatedAt = mobileWebSmsSessions[cleanPhone]
             ?.takeIf { now - it.createdAt <= MOBILE_WEB_SMS_SESSION_TTL_MS }
             ?.createdAt
-        return when {
-            h5CreatedAt != null && webCreatedAt != null ->
-                if (h5CreatedAt >= webCreatedAt) "H5_APP_GATEWAY" else "WEB_SSO"
-            h5CreatedAt != null -> "H5_APP_GATEWAY"
-            webCreatedAt != null -> "WEB_SSO"
-            else -> null
-        }
+        val candidates = listOfNotNull(
+            appDirectAt?.let { "APP_DIRECT" to it },
+            h5CreatedAt?.let { "H5_APP_GATEWAY" to it },
+            webCreatedAt?.let { "WEB_SSO" to it }
+        )
+        return candidates.maxByOrNull { it.second }?.first
     }
 
     internal fun clearMobileSmsSessionsForTest(phone: String) {
         val cleanPhone = phone.trim()
         mobileWebSmsSessions.remove(cleanPhone)
         mobileH5SmsSessions.remove(cleanPhone)
+        CmccAppDirectAuth.clearPendingSmsForTest(cleanPhone)
     }
 
     internal fun seedMobileSmsSessionsForTest(
@@ -1801,6 +1802,23 @@ object CarrierAuthService {
             DirectLoginResult.Failed("移动登录异常：${e.message ?: e.javaClass.simpleName}")
         }
     }
+
+    suspend fun requestMobileAppDirectSms(phone: String): SmsSendResult =
+        CmccAppDirectAuth.requestAppSms(phone)
+
+    suspend fun loginMobileAppDirectSms(
+        phone: String,
+        code: String,
+        savedServicePassword: String = "",
+        challengeId: String? = null,
+        riskToken: String? = null
+    ): DirectLoginResult = CmccAppDirectAuth.loginAppSms(
+        phone = phone,
+        smsCode = code,
+        savedServicePassword = savedServicePassword,
+        challengeId = challengeId,
+        riskToken = riskToken
+    )
 
     suspend fun requestMobileH5AppSms(phone: String): SmsSendResult = withContext(Dispatchers.IO) {
         val cleanPhone = phone.trim()
