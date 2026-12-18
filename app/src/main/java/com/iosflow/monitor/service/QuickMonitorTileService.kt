@@ -1,0 +1,100 @@
+package com.iosflow.monitor.service
+
+import android.app.PendingIntent
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+import android.service.quicksettings.Tile
+import android.service.quicksettings.TileService
+import com.iosflow.monitor.MainActivity
+import com.iosflow.monitor.data.FlowCalculator
+import com.iosflow.monitor.data.FlowStorage
+
+class QuickMonitorTileService : TileService() {
+
+    override fun onStartListening() {
+        super.onStartListening()
+        syncTile()
+    }
+
+    override fun onTileAdded() {
+        super.onTileAdded()
+        syncTile()
+    }
+
+    override fun onClick() {
+        super.onClick()
+        val storage = FlowStorage.getInstance(applicationContext)
+        if (!Settings.canDrawOverlays(this) || storage.activeAccount == null) {
+            val launchIntent = Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val pi = PendingIntent.getActivity(
+                    this,
+                    201,
+                    launchIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                startActivityAndCollapse(pi)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(launchIntent)
+            }
+            return
+        }
+
+        val running = storage.isOverlayRunning.value
+        if (running) {
+            FloatWindowService.stop(applicationContext)
+        } else {
+            FloatWindowService.start(applicationContext)
+        }
+        syncTile(overrideRunning = !running)
+    }
+
+    private fun syncTile(overrideRunning: Boolean? = null) {
+        val tile = qsTile ?: return
+        val storage = FlowStorage.getInstance(applicationContext)
+        val running = overrideRunning ?: storage.isOverlayRunning.value
+        val activeAcc = storage.activeAccount
+        val snapshot = storage.latestSnapshot.value?.takeIf { activeAcc != null && it.accountId == activeAcc.id }
+        val baseline = storage.baselineSnapshot.value
+        val previous = storage.previousSnapshot.value
+        val diff = FlowCalculator.computeDiff(baseline, previous, snapshot)
+
+        tile.label = "2TS 悬浮窗"
+        tile.state = when {
+            !Settings.canDrawOverlays(this) || activeAcc == null -> Tile.STATE_INACTIVE
+            running -> Tile.STATE_ACTIVE
+            else -> Tile.STATE_INACTIVE
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val activeErr = storage.lastErrorByAccount.value[activeAcc?.id]
+            tile.subtitle = when {
+                !Settings.canDrawOverlays(this) -> "需授权悬浮"
+                activeAcc == null -> "未选账号"
+                !activeErr.isNullOrBlank() -> if (FlowCalculator.isAuthExpiredErrorMessage(activeErr)) "⚠️ 会话待重登" else "⚠️ 查询异常"
+                running && snapshot != null -> FlowCalculator.resolvePrimaryQuotaDisplay(snapshot).let { q ->
+                    "${if (q.label == "通余") "余" else "用"}${q.valueText}·跳${FlowCalculator.formatCompactMb(diff?.jumpFromBaselineMb ?: 0.0)}"
+                }
+                running -> "监测中"
+                else -> "点击开启"
+            }
+        }
+        runCatching { tile.updateTile() }
+    }
+
+    companion object {
+        fun requestSync(context: Context) {
+            runCatching {
+                requestListeningState(
+                    context.applicationContext,
+                    ComponentName(context.applicationContext, QuickMonitorTileService::class.java)
+                )
+            }
+        }
+    }
+}

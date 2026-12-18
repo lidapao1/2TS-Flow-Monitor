@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="toggle_monitor"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_toggle_monitor_short"
+        android:shortcutLongLabel="@string/shortcut_toggle_monitor_long">
+        <intent
+            android:action="com.iosflow.monitor.shortcut.TOGGLE_MONITOR"
+            android:targetPackage="com.iosflow.monitor"
+            android:targetClass="com.iosflow.monitor.ShortcutActionActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="toggle_window"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_toggle_window_short"
+        android:shortcutLongLabel="@string/shortcut_toggle_window_long">
+        <intent
+            android:action="com.iosflow.monitor.shortcut.TOGGLE_WINDOW"
+            android:targetPackage="com.iosflow.monitor"
+            android:targetClass="com.iosflow.monitor.ShortcutActionActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="reset_baseline"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_reset_baseline_short"
+        android:shortcutLongLabel="@string/shortcut_reset_baseline_long">
+        <intent
+            android:action="com.iosflow.monitor.shortcut.RESET_BASELINE"
+            android:targetPackage="com.iosflow.monitor"
+            android:targetClass="com.iosflow.monitor.ShortcutActionActivity" />
+    </shortcut>
+</shortcuts>

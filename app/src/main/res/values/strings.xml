@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">2TS</string>
+    <string name="shortcut_toggle_monitor_short">开关监控</string>
+    <string name="shortcut_toggle_monitor_long">一键开启或停止悬浮窗监控</string>
+    <string name="shortcut_toggle_window_short">显隐悬浮窗</string>
+    <string name="shortcut_toggle_window_long">切换桌面悬浮窗显示或隐藏</string>
+    <string name="shortcut_reset_baseline_short">重置跳点</string>
+    <string name="shortcut_reset_baseline_long">立即将当前流量设为跳点基准</string>
+</resources>
