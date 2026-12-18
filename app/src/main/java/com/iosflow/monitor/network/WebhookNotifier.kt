@@ -253,11 +253,11 @@ object WebhookNotifier {
         val spec = buildWebhookRequestSpec(rawUrl, title, body)
             ?: return@withContext Result.failure(IllegalArgumentException("Webhook 地址无效或需以 http(s):// 开头"))
         runCatching {
-            val client = HttpClientProvider.client.newBuilder()
-                .callTimeout(10, TimeUnit.SECONDS)
-                .connectTimeout(8, TimeUnit.SECONDS)
-                .readTimeout(8, TimeUnit.SECONDS)
-                .build()
+            val client = HttpClientProvider.derivedClient("webhook_10s") {
+                callTimeout(10, TimeUnit.SECONDS)
+                connectTimeout(8, TimeUnit.SECONDS)
+                readTimeout(8, TimeUnit.SECONDS)
+            }
 
             val reqBuilder = Request.Builder()
                 .url(spec.url)

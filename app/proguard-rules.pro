@@ -1,1 +1,4 @@
--keepattributes *Annotation*
+-keepattributes *Annotation*,JavascriptInterface
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}

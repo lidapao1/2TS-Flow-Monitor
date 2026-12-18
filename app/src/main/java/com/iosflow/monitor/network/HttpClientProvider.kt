@@ -1,8 +1,12 @@
 package com.iosflow.monitor.network
 
+import android.annotation.SuppressLint
 import okhttp3.OkHttpClient
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
@@ -33,8 +37,14 @@ object HttpClientProvider {
     @Volatile
     private var ignoreHostnameVerifier: Boolean = false
 
+    private val EXPIRES_YEAR_REGEX = Regex("""\b(19\d{2}|20\d{2})\b""")
+    private val DASHED_4Y_DATE_REGEX = Regex("""(\b\d{1,2})-([A-Za-z]{3})-(\d{4}\b)""")
+    private val DASHED_2Y_DATE_REGEX = Regex("""(\b\d{1,2})-([A-Za-z]{3})-(\d{2}\b)""")
+    private val UTC_ZONE_TOKEN_REGEX = Regex("""\bUTC\b""", RegexOption.IGNORE_CASE)
+
     private val baseClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .callTimeout(25, TimeUnit.SECONDS)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
@@ -43,12 +53,17 @@ object HttpClientProvider {
             .build()
     }
 
-    private val trustAllManager: X509TrustManager by lazy {
-        object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        }
+    private val trustAllManager: X509TrustManager by lazy { createOptInTrustAllManager() }
+
+    /**
+     * Opt-in trust manager activated ONLY when the user explicitly toggles the 1TS packet-capture
+     * debug switch ("忽略 SSL 证书校验", default false). Standard requests always use [baseClient].
+     */
+    @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
+    private fun createOptInTrustAllManager(): X509TrustManager = object : X509TrustManager {
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
     }
 
     private val trustAllSslContext: SSLContext by lazy {
@@ -123,10 +138,16 @@ object HttpClientProvider {
 
             val isExpired = parts.drop(1).any { attr ->
                 val trimmed = attr.trim()
-                trimmed.equals("max-age=0", ignoreCase = true) ||
-                    trimmed.startsWith("max-age=-", ignoreCase = true) ||
-                    (trimmed.startsWith("expires=", ignoreCase = true) &&
-                        (trimmed.contains("1970") || trimmed.contains("1969")))
+                when {
+                    trimmed.startsWith("max-age=", ignoreCase = true) -> {
+                        val secs = trimmed.substringAfter('=').trim().toLongOrNull()
+                        secs != null && secs <= 0L
+                    }
+                    trimmed.startsWith("expires=", ignoreCase = true) -> {
+                        isCookieExpiresInPast(trimmed)
+                    }
+                    else -> false
+                }
             } || value.isEmpty() ||
                 value == "\"\"" ||
                 value.equals("deleted", ignoreCase = true) ||
@@ -146,6 +167,34 @@ object HttpClientProvider {
             }
         }
         return cookieMap.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    internal fun isCookieExpiresInPast(
+        expiresAttr: String,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val rawVal = expiresAttr.substringAfter('=', "").trim().trim('"')
+        if (rawVal.isEmpty()) return false
+        if (rawVal == "0" || rawVal == "-1") return true
+
+        val expanded4Y = DASHED_4Y_DATE_REGEX.replace(rawVal, "$1 $2 $3")
+        val expanded2Y = DASHED_2Y_DATE_REGEX.replace(expanded4Y) { m ->
+            val yy = m.groupValues[3].toIntOrNull() ?: 0
+            val yyyy = if (yy >= 70) 1900 + yy else 2000 + yy
+            "${m.groupValues[1]} ${m.groupValues[2]} $yyyy"
+        }
+        val normalized = UTC_ZONE_TOKEN_REGEX.replace(expanded2Y, "GMT")
+
+        val parsedEpochMs = runCatching {
+            Instant.from(DateTimeFormatter.RFC_1123_DATE_TIME.parse(normalized)).toEpochMilli()
+        }.getOrNull()
+        if (parsedEpochMs != null) {
+            return parsedEpochMs <= (nowEpochMs - 60_000L)
+        }
+
+        val yr = EXPIRES_YEAR_REGEX.find(expanded2Y)?.groupValues?.get(1)?.toIntOrNull()
+        val currentYear = Instant.ofEpochMilli(nowEpochMs).atZone(ZoneOffset.UTC).year
+        return yr != null && yr < currentYear
     }
 
     fun extractCookieValue(cookie: String, key: String): String? {

@@ -14,7 +14,7 @@ object FlowCalculator {
     private val COMPOSITE_SPLIT_REGEX = Regex("""[·•\-—_/|｜:：]+""")
     private val PAREN_SUFFIX_REGEX = Regex("""[（(]([^()（）]+)[)）]\s*$""")
     private val EXPLICIT_DATA_SIZE_REGEX = Regex("""\d+(?:\.\d+)?\s*(?:tb|gb|mb|kb)\b""", RegexOption.IGNORE_CASE)
-    private val EXPLICIT_NON_FLOW_QTY_REGEX = Regex("""\d+\s*(?:分钟|秒|条)(?:$|[^a-zA-Z])""")
+    private val EXPLICIT_NON_FLOW_QTY_REGEX = Regex("""\d+\s*(?:分钟|秒|条|天)(?:$|[^a-zA-Z])""")
 
     private val ALWAYS_NON_FLOW_KEYWORDS = listOf(
         "主叫", "被叫", "互拨", "短号",
@@ -32,7 +32,7 @@ object FlowCalculator {
 
     private val LEAF_NON_FLOW_KEYWORDS = listOf(
         "通话", "语音", "分钟", "拨打", "接听", "长途", "固话",
-        "短信", "彩信", "时长", "话费", "积分", "彩铃", "volte", "v网"
+        "短信", "彩信", "时长", "话费", "积分", "彩铃", "volte", "v网", "天数", "有效天"
     )
 
     fun isNonTrafficUnit(rawUnit: String): Boolean {
@@ -42,7 +42,32 @@ object FlowCalculator {
             u == "min" || u == "mins" || u.contains("minute") ||
             u == "h" || u.contains("hour") || u == "s" || u.contains("sec") ||
             u.contains("条") || u.contains("次") || u.contains("元") ||
+            u.contains("天") || u == "日" || u == "day" || u == "days" ||
             u.contains("点") || u.contains("封") || u.contains("个") || u.contains("张")
+    }
+
+    fun isNumericUnlimitedTrafficSentinel(totalMb: Double, remainMb: Double): Boolean {
+        return totalMb >= 9_000_000.0 ||
+            remainMb >= 9_000_000.0 ||
+            abs(totalMb - 999_999.0) < 1.5 ||
+            abs(remainMb - 999_999.0) < 1.5
+    }
+
+    fun isUnlimitedTitleForQuota(rawText: String, hasFiniteCap: Boolean): Boolean {
+        val cleaned = rawText.lowercase(Locale.ROOT)
+            .replace("不限速", "")
+            .replace("不限客户端", "")
+            .replace("不限app", "")
+            .replace("不限应用", "")
+            .replace("不限时段", "")
+        if (cleaned.contains("不限量") || cleaned.contains("无限量") || cleaned.contains("无限制")) {
+            return true
+        }
+        if (hasFiniteCap) return false
+        return cleaned.contains("不限") ||
+            cleaned.contains("无限") ||
+            cleaned.contains("畅享") ||
+            cleaned.contains("达量降速")
     }
 
     fun isNonTrafficResourceTitle(rawTitle: String): Boolean {
@@ -146,6 +171,11 @@ object FlowCalculator {
         } else {
             0.0
         }
+        val prevPublicFreeDelta = if (includePublicFreeInDelta) {
+            cleanZero(current.publicFreeUsedMb - resolvedPrevious.publicFreeUsedMb)
+        } else {
+            0.0
+        }
 
         return FlowDiff(
             baselineTimeMillis = baseline.queryTimeMillis,
@@ -154,7 +184,8 @@ object FlowCalculator {
             jumpFromBaselineMb = cleanZero(baselinePair.first),
             jumpFromPreviousMb = cleanZero(previousPair.first),
             directDeltaFromBaselineMb = cleanZero(baselinePair.second),
-            publicFreeDeltaFromBaselineMb = publicFreeDelta
+            publicFreeDeltaFromBaselineMb = publicFreeDelta,
+            freeDeltaFromPreviousMb = cleanZero(previousPair.second + prevPublicFreeDelta)
         )
     }
 
@@ -196,9 +227,15 @@ object FlowCalculator {
 
         var jumpMb = 0.0
         var directMb = 0.0
+        val elapsedFromBaseMs = curr.queryTimeMillis - base.queryTimeMillis
         for ((key, pair) in currMap) {
             val (category, currUsed) = pair
-            val baseUsed = baseMap[key] ?: 0.0
+            val isLateLoadedExistingBucket = !baseMap.containsKey(key) &&
+                base.items.isNotEmpty() &&
+                currUsed >= 500.0 &&
+                curr.totalQuotaMb > base.totalQuotaMb + 256.0 &&
+                elapsedFromBaseMs in 0L..300_000L
+            val baseUsed = if (isLateLoadedExistingBucket) currUsed else (baseMap[key] ?: 0.0)
             val delta = currUsed - baseUsed
             val title = titleMap[key].orEmpty()
 
@@ -360,6 +397,92 @@ object FlowCalculator {
             }
         }
         return deltas
+    }
+
+    data class BucketValueDelta(
+        val totalDeltaMb: Double,
+        val changedItemCount: Int
+    )
+
+    /**
+     * Computes value-keyed per-[SubPackageItem] session deltas by pairing baseline and current items
+     * within each `(category, title)` bucket in descending `(totalMb, usedMb)` order.
+     *
+     * Keying by [SubPackageItem] structural value equality (rather than Java object reference identity)
+     * stays 100% invariant across Jetpack Compose `remember(allItems)` cache reuse when `latestSnapshot`
+     * refreshes its timestamp without changing sub-package values, while keeping untouched (`0 MB`) and
+     * pre-exhausted (`30 GB -> 30 GB`) sibling packs at zero delta.
+     */
+    fun computeValueBucketSessionDeltas(
+        baseline: FlowSnapshot?,
+        current: FlowSnapshot?
+    ): Map<SubPackageItem, BucketValueDelta> {
+        if (baseline == null || current == null) return emptyMap()
+        if (baseline.accountId != current.accountId) return emptyMap()
+        if (baseline.items.isEmpty() || current.items.isEmpty()) return emptyMap()
+
+        val rankComparator = compareByDescending<SubPackageItem> { it.totalMb }
+            .thenByDescending { it.usedMb }
+
+        val baseGroups = HashMap<String, MutableList<SubPackageItem>>()
+        for (item in baseline.items) {
+            if (isNonTrafficResourceTitle(item.title)) continue
+            val key = "${item.category.name}|${item.title.trim()}"
+            baseGroups.getOrPut(key) { mutableListOf() }.add(item)
+        }
+        baseGroups.values.forEach { it.sortWith(rankComparator) }
+
+        val currGroups = LinkedHashMap<String, MutableList<SubPackageItem>>()
+        for (item in current.items) {
+            if (isNonTrafficResourceTitle(item.title)) continue
+            val key = "${item.category.name}|${item.title.trim()}"
+            currGroups.getOrPut(key) { mutableListOf() }.add(item)
+        }
+
+        val valueDeltas = LinkedHashMap<SubPackageItem, BucketValueDelta>()
+        for ((key, currList) in currGroups) {
+            currList.sortWith(rankComparator)
+            val baseList = baseGroups[key].orEmpty()
+            currList.forEachIndexed { idx, currItem ->
+                val baseUsed = baseList.getOrNull(idx)?.usedMb ?: 0.0
+                val delta = currItem.usedMb - baseUsed
+                if (delta >= 0.01 && !delta.isNaN() && !delta.isInfinite()) {
+                    val prev = valueDeltas[currItem]
+                    valueDeltas[currItem] = if (prev == null) {
+                        BucketValueDelta(totalDeltaMb = delta, changedItemCount = 1)
+                    } else {
+                        BucketValueDelta(
+                            totalDeltaMb = prev.totalDeltaMb + delta,
+                            changedItemCount = prev.changedItemCount + 1
+                        )
+                    }
+                }
+            }
+        }
+        return valueDeltas
+    }
+
+    fun filterChangedSubPackages(
+        items: List<SubPackageItem>,
+        valueDeltas: Map<SubPackageItem, BucketValueDelta>
+    ): List<SubPackageItem> {
+        if (items.isEmpty() || valueDeltas.isEmpty()) return emptyList()
+        val remaining = HashMap<SubPackageItem, Int>(valueDeltas.size)
+        for ((k, v) in valueDeltas) {
+            if (v.changedItemCount > 0 && v.totalDeltaMb >= 0.01) {
+                remaining[k] = v.changedItemCount
+            }
+        }
+        if (remaining.isEmpty()) return emptyList()
+        return items.filter { item ->
+            val quota = remaining[item] ?: 0
+            if (quota > 0) {
+                remaining[item] = quota - 1
+                true
+            } else {
+                false
+            }
+        }
     }
 
     fun lookupGroupSessionDeltaMb(
@@ -672,12 +795,14 @@ object FlowCalculator {
     fun buildMultiAccountShareSummary(
         accounts: List<CarrierAccount>,
         latestByAccount: Map<String, FlowSnapshot>,
-        baselineByAccount: Map<String, FlowSnapshot>
+        baselineByAccount: Map<String, FlowSnapshot>,
+        unlimitedCountAsFree: Boolean = false,
+        provinceCountAsFree: Boolean = false,
+        includePublicFreeInDelta: Boolean = true
     ): String {
         if (accounts.isEmpty()) return "【2TS 多卡聚合总览】暂无账号"
         var balanceSum = 0.0
         var balanceCount = 0
-        var totalRemainMb = 0.0
         var totalJumpMb = 0.0
         var totalMonthFreeMb = 0.0
 
@@ -687,10 +812,17 @@ object FlowCalculator {
                 balanceSum += it
                 balanceCount++
             }
-            totalRemainMb += snap.domesticRemainMb.coerceAtLeast(0.0)
-            totalMonthFreeMb += (snap.directUsedMb + snap.publicFreeUsedMb).coerceAtLeast(0.0)
+            val publicFree = if (includePublicFreeInDelta) snap.publicFreeUsedMb else 0.0
+            totalMonthFreeMb += (snap.directUsedMb + publicFree).coerceAtLeast(0.0)
             val base = baselineByAccount[acc.id]
-            val diff = computeDiff(base, base, snap)
+            val diff = computeDiff(
+                baseline = base,
+                previous = base,
+                current = snap,
+                unlimitedCountAsFree = unlimitedCountAsFree,
+                provinceCountAsFree = provinceCountAsFree,
+                includePublicFreeInDelta = includePublicFreeInDelta
+            )
             totalJumpMb += (diff?.jumpFromBaselineMb ?: 0.0).coerceAtLeast(0.0)
         }
 
@@ -716,8 +848,18 @@ object FlowCalculator {
                 } else {
                     val q = resolvePrimaryQuotaDisplay(snap)
                     val base = baselineByAccount[acc.id]
-                    val cardJump = (computeDiff(base, base, snap)?.jumpFromBaselineMb ?: 0.0).coerceAtLeast(0.0)
-                    val cardMonthFree = (snap.directUsedMb + snap.publicFreeUsedMb).coerceAtLeast(0.0)
+                    val cardJump = (
+                        computeDiff(
+                            baseline = base,
+                            previous = base,
+                            current = snap,
+                            unlimitedCountAsFree = unlimitedCountAsFree,
+                            provinceCountAsFree = provinceCountAsFree,
+                            includePublicFreeInDelta = includePublicFreeInDelta
+                        )?.jumpFromBaselineMb ?: 0.0
+                    ).coerceAtLeast(0.0)
+                    val publicFree = if (includePublicFreeInDelta) snap.publicFreeUsedMb else 0.0
+                    val cardMonthFree = (snap.directUsedMb + publicFree).coerceAtLeast(0.0)
                     append("\n$header: ${q.label} ${q.valueText} | 跳 ${formatCompactMb(cardJump)} | 月免 ${formatCompactMb(cardMonthFree)} | 余额 ${snap.balanceText}")
                 }
             }

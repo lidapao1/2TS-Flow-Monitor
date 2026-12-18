@@ -30,6 +30,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -57,7 +58,7 @@ import org.json.JSONObject
 
 private const val VERIFY_ORIGIN = "https://img.client.10010.com"
 
-private class UnicomRiskJsBridge(
+internal class UnicomRiskJsBridge(
     private val mainHandler: Handler,
     private val onResult: (String) -> Unit,
     private val onAbort: () -> Unit
@@ -85,6 +86,10 @@ private class UnicomRiskJsBridge(
     }
 }
 
+private fun attachUnicomRiskBridge(webView: WebView, bridge: UnicomRiskJsBridge) {
+    webView.addJavascriptInterface(bridge, "UnicomRiskBridge")
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun UnicomRiskVerifyDialog(
@@ -92,7 +97,9 @@ fun UnicomRiskVerifyDialog(
     onDismiss: () -> Unit,
     onResultToken: (String) -> Unit
 ) {
-    val isDark = LocalLiquidColors.current.isDark
+    val colors = LocalLiquidColors.current
+    val isDark = colors.isDark
+    val accentColor = colors.accentBlue
     val headerBg = if (isDark) Color(0xFF1C1C1E) else Color(0xFFF7F7F9)
     val contentBg = if (isDark) Color(0xFF000000) else Color(0xFFFFFFFF)
     val titleColor = if (isDark) Color(0xFFFFFFFF) else Color(0xFF111111)
@@ -101,8 +108,8 @@ fun UnicomRiskVerifyDialog(
 
     var loadProgress by remember { mutableIntStateOf(0) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    var webViewRef: WebView? = remember { null }
-    val bridge = remember(mainHandler) {
+    val webViewHolder = remember { arrayOfNulls<WebView>(1) }
+    val bridge: UnicomRiskJsBridge = remember(mainHandler) {
         UnicomRiskJsBridge(
             mainHandler = mainHandler,
             onResult = onResultToken,
@@ -111,7 +118,7 @@ fun UnicomRiskVerifyDialog(
     }
 
     val isCmccSlider = challenge.carrier == Carrier.MOBILE || challenge.action == "cmcc_app_login_214100"
-    val cmccProxy = remember(challenge.verificationId, isCmccSlider, isDark) {
+    val cmccProxy = remember(challenge.verificationId, isCmccSlider) {
         if (isCmccSlider) {
             val ctxObj = runCatching { JSONObject(challenge.contextJson) }.getOrNull()
             val appId = ctxObj?.optString("appId", "").orEmpty().ifBlank { CmccAppDirectAuth.LOGIN_CAPTCHA_APP_ID }
@@ -120,17 +127,24 @@ fun UnicomRiskVerifyDialog(
             null
         }
     }
+    SideEffect {
+        cmccProxy?.isDark = isDark
+    }
 
-    DisposableEffect(challenge.verificationId) {
+    DisposableEffect(challenge.verificationId, isCmccSlider) {
         onDispose {
             bridge.isDisposed = true
             mainHandler.removeCallbacksAndMessages(null)
-            webViewRef?.apply {
+            webViewHolder[0]?.apply {
+                (parent as? ViewGroup)?.removeView(this)
                 stopLoading()
+                loadUrl("about:blank")
+                webChromeClient = null
                 removeJavascriptInterface("UnicomRiskBridge")
+                clearHistory()
                 destroy()
             }
-            webViewRef = null
+            webViewHolder[0] = null
             cmccProxy?.close()
         }
     }
@@ -217,7 +231,7 @@ fun UnicomRiskVerifyDialog(
             ) {
                 Text(
                     text = "取消",
-                    color = Color(0xFF007AFF),
+                    color = accentColor,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier
@@ -251,12 +265,12 @@ fun UnicomRiskVerifyDialog(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = "刷新",
-                        color = Color(0xFF007AFF),
+                        color = accentColor,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Medium,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .clickable { webViewRef?.loadUrl(cmccProxy.entryUrl) }
+                            .clickable { webViewHolder[0]?.loadUrl(cmccProxy.entryUrl) }
                             .padding(horizontal = 4.dp, vertical = 2.dp)
                     )
                 }
@@ -269,7 +283,7 @@ fun UnicomRiskVerifyDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(2.dp),
-                    color = Color(0xFF007AFF),
+                    color = accentColor,
                     trackColor = Color.Transparent
                 )
             }
@@ -283,14 +297,14 @@ fun UnicomRiskVerifyDialog(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
-                            webViewRef = this
+                            webViewHolder[0] = this
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
                             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                             // Keep "unicom" out of User-Agent so loginRisk runs in web postMessage mode (!ms.isInApp())
                             settings.userAgentString =
                                 "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; ${Build.MODEL}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
-                            addJavascriptInterface(bridge, "UnicomRiskBridge")
+                            attachUnicomRiskBridge(this, bridge)
                             webChromeClient = object : WebChromeClient() {
                                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                     loadProgress = newProgress

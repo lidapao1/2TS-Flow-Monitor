@@ -1,5 +1,6 @@
 package com.iosflow.monitor.service
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
@@ -41,6 +42,7 @@ class QuickMonitorTileService : TileService() {
                 startActivityAndCollapse(pi)
             } else {
                 @Suppress("DEPRECATION")
+                @SuppressLint("StartActivityAndCollapseDeprecated")
                 startActivityAndCollapse(launchIntent)
             }
             return
@@ -58,12 +60,20 @@ class QuickMonitorTileService : TileService() {
     private fun syncTile(overrideRunning: Boolean? = null) {
         val tile = qsTile ?: return
         val storage = FlowStorage.getInstance(applicationContext)
+        val curSettings = storage.settings.value
         val running = overrideRunning ?: storage.isOverlayRunning.value
         val activeAcc = storage.activeAccount
         val snapshot = storage.latestSnapshot.value?.takeIf { activeAcc != null && it.accountId == activeAcc.id }
-        val baseline = storage.baselineSnapshot.value
-        val previous = storage.previousSnapshot.value
-        val diff = FlowCalculator.computeDiff(baseline, previous, snapshot)
+        val baseline = storage.baselineSnapshot.value?.takeIf { activeAcc != null && it.accountId == activeAcc.id }
+        val previous = storage.previousSnapshot.value?.takeIf { activeAcc != null && it.accountId == activeAcc.id }
+        val diff = FlowCalculator.computeDiff(
+            baseline = baseline,
+            previous = previous,
+            current = snapshot,
+            unlimitedCountAsFree = curSettings.unlimitedCountAsFree,
+            provinceCountAsFree = curSettings.provinceCountAsFree,
+            includePublicFreeInDelta = curSettings.includePublicFreeInDelta
+        )
 
         tile.label = "2TS 悬浮窗"
         tile.state = when {
@@ -88,7 +98,13 @@ class QuickMonitorTileService : TileService() {
     }
 
     companion object {
-        fun requestSync(context: Context) {
+        @Volatile
+        private var lastRequestAtMs: Long = 0L
+
+        fun requestSync(context: Context, force: Boolean = false) {
+            val now = System.currentTimeMillis()
+            if (!force && now - lastRequestAtMs < 1_500L) return
+            lastRequestAtMs = now
             runCatching {
                 requestListeningState(
                     context.applicationContext,

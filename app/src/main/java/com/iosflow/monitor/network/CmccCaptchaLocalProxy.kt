@@ -5,6 +5,7 @@ import okhttp3.ConnectionSpec
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -16,7 +17,8 @@ import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -30,7 +32,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class CmccCaptchaLocalProxy(
     private val appId: String = CmccAppDirectAuth.LOGIN_CAPTCHA_APP_ID,
-    private val isDark: Boolean = false,
+    @Volatile var isDark: Boolean = false,
     private val upstreamOrigin: String = CmccAppDirectAuth.LOGIN_CAPTCHA_ORIGIN,
     private val upstreamFetcher: ((UpstreamRequest) -> UpstreamResponse)? = null
 ) : AutoCloseable {
@@ -51,7 +53,14 @@ class CmccCaptchaLocalProxy(
     private val closed = AtomicBoolean(false)
     private val secretToken = UUID.randomUUID().toString().replace("-", "")
     private val serverSocket = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
-    private val executor: ExecutorService = Executors.newCachedThreadPool()
+    private val executor: ExecutorService = ThreadPoolExecutor(
+        2,
+        6,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(24),
+        ThreadPoolExecutor.DiscardPolicy()
+    )
 
     val port: Int = serverSocket.localPort
     val entryUrl: String = "http://127.0.0.1:$port/login-captcha.html?k=$secretToken"
@@ -140,6 +149,12 @@ class CmccCaptchaLocalProxy(
                     return
                 }
 
+                val reqOrigin = reqHeaders["origin"]?.trim().orEmpty()
+                if (reqOrigin.isNotEmpty() && reqOrigin != "http://127.0.0.1:$port") {
+                    writeResponse(output, 403, "text/plain; charset=utf-8", "Forbidden".toByteArray())
+                    return
+                }
+
                 val targetUrl = buildString {
                     append(upstreamOrigin.trimEnd('/'))
                     append('/')
@@ -188,15 +203,32 @@ class CmccCaptchaLocalProxy(
             builder.get()
         }
         return proxyHttpClient.newCall(builder.build()).execute().use { resp ->
-            val bytes = resp.body?.bytes() ?: ByteArray(0)
+            val bytes = readBoundedResponseBytes(resp.body?.byteStream(), resp.body?.contentLength() ?: -1L)
             if (resp.code !in 200..299) {
                 Log.w("CmccSliderProxy", "upstream HTTP ${resp.code} for ${req.url.substringBefore('?')}")
             }
             UpstreamResponse(
                 statusCode = resp.code,
                 contentType = resp.header("Content-Type").orEmpty(),
-                body = if (bytes.size <= MAX_RESP_BODY_BYTES) bytes else ByteArray(0)
+                body = bytes
             )
+        }
+    }
+
+    private fun readBoundedResponseBytes(stream: InputStream?, declaredLength: Long): ByteArray {
+        if (stream == null || declaredLength > MAX_RESP_BODY_BYTES) return ByteArray(0)
+        stream.use { input ->
+            val bos = ByteArrayOutputStream(if (declaredLength in 1..65_536) declaredLength.toInt() else 8_192)
+            val buf = ByteArray(8_192)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > MAX_RESP_BODY_BYTES) return ByteArray(0)
+                bos.write(buf, 0, n)
+            }
+            return bos.toByteArray()
         }
     }
 
@@ -299,7 +331,7 @@ class CmccCaptchaLocalProxy(
                     statusEl.textContent = '请手动拖动官方滑块，通过后将自动完成登录';
                     var w = Math.min(300, Math.max(220, (document.documentElement.clientWidth || 320) - 24));
                     window._zw.Captcha(verifyEl, {
-                      appId: '$appId',
+                      appId: ${JSONObject.quote(appId)},
                       language: 'cn',
                       isSaaS: false,
                       showVoice: false,

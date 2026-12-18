@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Non-root cellular data (`cmnet` / 4G / 5G) network binder using standard Android
@@ -33,18 +34,15 @@ object CellularNetworkHelper {
 
     class InteractiveCellularSession internal constructor(
         private val cm: ConnectivityManager?,
-        private val previousBound: Network?,
-        private val callback: ConnectivityManager.NetworkCallback?,
-        @Volatile var isBound: Boolean
+        private val callback: ConnectivityManager.NetworkCallback?
     ) : Closeable {
-        private val closed = AtomicBoolean(false)
+        internal val closed = AtomicBoolean(false)
+        @Volatile
+        var isBound: Boolean = false
 
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
-            if (isBound) {
-                runCatching { cm?.bindProcessToNetwork(previousBound) }
-                isBound = false
-            }
+            releaseProcessCellularLease(cm, this)
             callback?.let { cb ->
                 runCatching { cm?.unregisterNetworkCallback(cb) }
             }
@@ -53,6 +51,48 @@ object CellularNetworkHelper {
 
     private val bindingMutex = Mutex()
     private val observerRegistered = AtomicBoolean(false)
+    private val leaseLock = Any()
+    private val activeLeases = LinkedHashMap<Any, Network>()
+    private var savedBaselineBoundNetwork: Network? = null
+
+    private fun acquireProcessCellularLease(
+        cm: ConnectivityManager,
+        owner: Any,
+        cellNetwork: Network
+    ): Boolean = synchronized(leaseLock) {
+        if (owner is InteractiveCellularSession && owner.closed.get()) return false
+        if (activeLeases.isEmpty()) {
+            savedBaselineBoundNetwork = runCatching { cm.boundNetworkForProcess }.getOrNull()
+        }
+        val ok = runCatching { cm.bindProcessToNetwork(cellNetwork) }.getOrDefault(false)
+        if (ok) {
+            activeLeases[owner] = cellNetwork
+        } else if (activeLeases.isEmpty()) {
+            savedBaselineBoundNetwork = null
+        }
+        ok
+    }
+
+    private fun releaseProcessCellularLease(cm: ConnectivityManager?, owner: Any) {
+        synchronized(leaseLock) {
+            val removed = activeLeases.remove(owner) ?: return
+            if (cm == null) {
+                activeLeases.clear()
+                savedBaselineBoundNetwork = null
+                return
+            }
+            val fallback = activeLeases.values.lastOrNull()
+            if (fallback != null) {
+                if (fallback != removed) {
+                    runCatching { cm.bindProcessToNetwork(fallback) }
+                }
+            } else {
+                val restore = savedBaselineBoundNetwork
+                savedBaselineBoundNetwork = null
+                runCatching { cm.bindProcessToNetwork(restore) }
+            }
+        }
+    }
 
     fun isDefaultNetworkPureCellular(context: Context): Boolean {
         return runCatching {
@@ -97,14 +137,22 @@ object CellularNetworkHelper {
         val defaultCell = isDefaultNetworkPureCellular(appCtx)
         if (cm == null) {
             onStateChanged(false)
-            return InteractiveCellularSession(null, null, null, false)
+            return InteractiveCellularSession(null, null)
         }
-        val previousBound = runCatching { cm.boundNetworkForProcess }.getOrNull()
-        var sessionRef: InteractiveCellularSession? = null
+        val sessionRef = AtomicReference<InteractiveCellularSession?>(null)
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val ok = runCatching { cm.bindProcessToNetwork(network) }.getOrDefault(false)
-                sessionRef?.isBound = ok
+                val sess = sessionRef.get()
+                if (sess != null && sess.closed.get()) return
+                val ownerKey = sess ?: this
+                val ok = acquireProcessCellularLease(cm, ownerKey, network)
+                if (sess != null) {
+                    if (sess.closed.get()) {
+                        releaseProcessCellularLease(cm, ownerKey)
+                        return
+                    }
+                    sess.isBound = ok
+                }
                 onStateChanged(ok || defaultCell)
             }
 
@@ -123,11 +171,9 @@ object CellularNetworkHelper {
         }.getOrDefault(false)
         val session = InteractiveCellularSession(
             cm = cm,
-            previousBound = previousBound,
-            callback = if (reqOk) cb else null,
-            isBound = false
+            callback = if (reqOk) cb else null
         )
-        sessionRef = session
+        sessionRef.set(session)
         if (defaultCell) {
             onStateChanged(true)
         }
@@ -152,7 +198,7 @@ object CellularNetworkHelper {
             )
         }
 
-        val previousBound = runCatching { cm.boundNetworkForProcess }.getOrNull()
+        val leaseToken = Any()
         val deferredNet = CompletableDeferred<Network?>()
         var registeredCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -187,7 +233,7 @@ object CellularNetworkHelper {
                 null
             }
             val bindOk = if (cellNet != null) {
-                runCatching { cm.bindProcessToNetwork(cellNet) }.getOrDefault(false).also {
+                acquireProcessCellularLease(cm, leaseToken, cellNet).also {
                     didBindProcess = it
                 }
             } else {
@@ -212,7 +258,7 @@ object CellularNetworkHelper {
         } finally {
             withContext(NonCancellable) {
                 if (didBindProcess) {
-                    runCatching { cm.bindProcessToNetwork(previousBound) }
+                    releaseProcessCellularLease(cm, leaseToken)
                 }
                 registeredCallback?.let { cb ->
                     runCatching { cm.unregisterNetworkCallback(cb) }

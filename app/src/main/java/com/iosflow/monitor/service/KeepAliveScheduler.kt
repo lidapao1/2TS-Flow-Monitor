@@ -17,6 +17,7 @@ import android.util.Log
 import com.iosflow.monitor.data.FlowStorage
 import com.iosflow.monitor.network.RedactedLogFormatter
 import com.iosflow.monitor.model.Carrier
+import com.iosflow.monitor.model.CarrierAccount
 import com.iosflow.monitor.model.QueryResult
 import com.iosflow.monitor.network.KeepAliveCookieInspector
 import com.iosflow.monitor.network.MobileClient
@@ -25,6 +26,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
@@ -43,8 +45,20 @@ object KeepAliveScheduler {
 
     private val lastHeartbeatByAccount = ConcurrentHashMap<String, Long>()
 
-    fun ensureScheduled(context: Context) {
+    internal fun shouldArmKeepAlive(
+        isOverlayDesired: Boolean,
+        accounts: List<CarrierAccount>
+    ): Boolean {
+        return isOverlayDesired || accounts.any { KeepAliveCookieInspector.hasMobileKeepAliveMaterial(it) }
+    }
+
+    fun ensureScheduled(context: Context, storageOverride: FlowStorage? = null) {
         val appCtx = context.applicationContext
+        val storage = storageOverride ?: FlowStorage.getInstance(appCtx)
+        if (!shouldArmKeepAlive(storage.isOverlayDesired(), storage.accounts.value)) {
+            cancelAll(appCtx)
+            return
+        }
         runCatching {
             val js = appCtx.getSystemService(JobScheduler::class.java)
             if (js != null && js.getPendingJob(JOB_ID) == null) {
@@ -60,6 +74,17 @@ object KeepAliveScheduler {
             }
         }
         scheduleNextAlarm(appCtx, ALARM_INTERVAL_MS)
+    }
+
+    fun cancelAll(context: Context) {
+        val appCtx = context.applicationContext
+        runCatching {
+            appCtx.getSystemService(JobScheduler::class.java)?.cancel(JOB_ID)
+        }
+        runCatching {
+            val am = appCtx.getSystemService(AlarmManager::class.java)
+            am?.cancel(buildAlarmPendingIntent(appCtx))
+        }
     }
 
     fun scheduleNextAlarm(context: Context, delayMs: Long = ALARM_INTERVAL_MS) {
@@ -91,6 +116,10 @@ object KeepAliveScheduler {
     suspend fun runKeepAliveTick(context: Context, source: String) {
         val appCtx = context.applicationContext
         val storage = FlowStorage.getInstance(appCtx)
+        if (!shouldArmKeepAlive(storage.isOverlayDesired(), storage.accounts.value)) {
+            cancelAll(appCtx)
+            return
+        }
 
         // Auto-resurrect overlay if user desired it running and OS cleared the process
         if (storage.isOverlayDesired() &&
@@ -119,18 +148,21 @@ object KeepAliveScheduler {
                 }
                 when (val res = MultiCarrierRepository.queryFlow(acc)) {
                     is QueryResult.Success -> {
-                        val isRenew = FlowStorage.shouldCountSnapshotAsSsoRenewal(
-                            res.snapshot.rawSummary,
-                            res.snapshot.updatedCookie
-                        )
                         storage.recordSnapshot(res.snapshot)
                         storage.setAccountQueryError(acc.id, null)
-                        storage.recordBackgroundHeartbeat(acc.id, ssoRenewed = isRenew)
+                        storage.recordBackgroundHeartbeat(acc.id, ssoRenewed = false)
                         lastHeartbeatByAccount[acc.id] = System.currentTimeMillis()
                         storage.setDiagnosticLog("[移动长效守护][$source] 主卡自动续期刷新成功")
                         Log.i("2TSCellularReauth", RedactedLogFormatter.redact("tick[$source] active SUCCESS: ${res.snapshot.rawSummary}"))
                     }
                     is QueryResult.Error -> {
+                        if (!res.updatedCookie.isNullOrBlank() || !res.updatedToken.isNullOrBlank()) {
+                            storage.updateAccountCookieSilently(
+                                acc.id,
+                                res.updatedCookie.orEmpty(),
+                                res.updatedToken
+                            )
+                        }
                         if (res.authExpired) {
                             storage.setAccountQueryError(acc.id, res.message)
                         }
@@ -185,25 +217,32 @@ object KeepAliveScheduler {
 class KeepAliveAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val appCtx = context.applicationContext
+        val storage = FlowStorage.getInstance(appCtx)
+        if (!KeepAliveScheduler.shouldArmKeepAlive(storage.isOverlayDesired(), storage.accounts.value)) {
+            KeepAliveScheduler.cancelAll(appCtx)
+            return
+        }
         KeepAliveScheduler.scheduleNextAlarm(appCtx)
 
         val pm = appCtx.getSystemService(PowerManager::class.java)
         val wl = runCatching {
             pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "IosFlowMonitor::KeepAliveAlarm")?.apply {
                 setReferenceCounted(false)
-                acquire(32_000L)
+                acquire(10_000L)
             }
         }.getOrNull()
 
         val pending = goAsync()
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scope.launch {
             try {
-                withTimeoutOrNull(29_000L) {
+                withTimeoutOrNull(8_500L) {
                     KeepAliveScheduler.runKeepAliveTick(appCtx, "Alarm4m")
                 }
             } finally {
                 runCatching { if (wl?.isHeld == true) wl.release() }
                 runCatching { pending.finish() }
+                scope.cancel()
             }
         }
     }
@@ -215,6 +254,11 @@ class KeepAliveJobService : JobService() {
 
     override fun onStartJob(params: JobParameters?): Boolean {
         val appCtx = applicationContext
+        val storage = FlowStorage.getInstance(appCtx)
+        if (!KeepAliveScheduler.shouldArmKeepAlive(storage.isOverlayDesired(), storage.accounts.value)) {
+            KeepAliveScheduler.cancelAll(appCtx)
+            return false
+        }
         KeepAliveScheduler.scheduleNextAlarm(appCtx)
         jobScope?.cancel()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -225,7 +269,13 @@ class KeepAliveJobService : JobService() {
                     KeepAliveScheduler.runKeepAliveTick(appCtx, "Job15m")
                 }
             } finally {
-                runCatching { jobFinished(params, false) }
+                if (isActive) {
+                    runCatching { jobFinished(params, false) }
+                }
+                if (jobScope === scope) {
+                    jobScope = null
+                }
+                scope.cancel()
             }
         }
         return true

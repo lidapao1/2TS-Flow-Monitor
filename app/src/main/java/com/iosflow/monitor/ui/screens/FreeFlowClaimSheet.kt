@@ -49,8 +49,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.iosflow.monitor.model.Carrier
+import com.iosflow.monitor.model.CarrierAccount
 import com.iosflow.monitor.ui.components.IosGroupedSection
 import com.iosflow.monitor.ui.components.IosSegmentedControl
+import com.iosflow.monitor.ui.components.LiquidGlassCard
 import com.iosflow.monitor.ui.theme.LiquidBackground
 import com.iosflow.monitor.ui.theme.ConfigureEdgeToEdgeDialogWindow
 import com.iosflow.monitor.ui.theme.LocalLiquidColors
@@ -169,11 +171,12 @@ private val TELECOM_WELFARE_ITEMS = listOf(
 @Composable
 fun FreeFlowClaimSheet(
     activeCarrier: Carrier,
+    activeAccountId: String? = null,
+    accounts: List<CarrierAccount> = emptyList(),
     onLaunchSpeedVerify: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val colors = LocalLiquidColors.current
-    val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
 
     val initialTab = remember(activeCarrier) {
@@ -185,6 +188,7 @@ fun FreeFlowClaimSheet(
     }
     var selectedTab by remember { mutableIntStateOf(initialTab) }
     var copiedTip by remember { mutableStateOf<String?>(null) }
+    var activeClaimWebTarget by remember { mutableStateOf<ClaimWelfareItem?>(null) }
 
     LaunchedEffect(copiedTip) {
         if (copiedTip != null) {
@@ -193,13 +197,18 @@ fun FreeFlowClaimSheet(
         }
     }
 
+    val selectedCarrier = when (selectedTab) {
+        0 -> Carrier.MOBILE
+        1 -> Carrier.UNICOM
+        else -> Carrier.TELECOM
+    }
     val currentItems = when (selectedTab) {
         0 -> MOBILE_WELFARE_ITEMS
         1 -> UNICOM_WELFARE_ITEMS
         else -> TELECOM_WELFARE_ITEMS
     }
 
-    val barBg = colors.glassSurfaceStrong
+    val barBg = colors.glassSurfaceStrong.copy(alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.88f))
     val badgeGreen = Color(0xFF34C759)
 
     Dialog(
@@ -289,13 +298,7 @@ fun FreeFlowClaimSheet(
                         },
                         onVerifyHost = onLaunchSpeedVerify?.let { cb -> { cb(item.sampleHost) } },
                         onOpenUrl = {
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(item.url))
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                context.startActivity(intent)
-                            }.onFailure {
-                                Toast.makeText(context, "未找到可用浏览器打开链接", Toast.LENGTH_SHORT).show()
-                            }
+                            activeClaimWebTarget = item
                         }
                     )
                 }
@@ -303,7 +306,7 @@ fun FreeFlowClaimSheet(
                 item {
                     IosGroupedSection(title = "使用说明") {
                         Text(
-                            text = "提示：领取成功后回到「概览」点击刷新即可看到新增定向流量包；若个别新包被运营商标记为通用，可长按该子套餐手动改归为「定向免流」。",
+                            text = "提示：点击「去领取」将在应用内自动注入当前对应运营商登录态打开活动页（右上角亦可切外部浏览器）；领取成功后回「概览」刷新即可看到新流量包。",
                             color = colors.textSecondary,
                             fontSize = 12.5.sp,
                             lineHeight = 18.sp,
@@ -313,6 +316,21 @@ fun FreeFlowClaimSheet(
                     Spacer(Modifier.height(bottomInset + 20.dp))
                 }
             }
+            }
+
+            activeClaimWebTarget?.let { target ->
+                val matchedAccount = remember(accounts, selectedCarrier, activeAccountId) {
+                    accounts.firstOrNull { it.id == activeAccountId && it.carrier == selectedCarrier && it.cookie.isNotBlank() }
+                        ?: accounts.firstOrNull { it.carrier == selectedCarrier && it.cookie.isNotBlank() }
+                        ?: accounts.firstOrNull { it.carrier == selectedCarrier }
+                }
+                AuthenticatedServiceWebDialog(
+                    title = target.title,
+                    url = target.url,
+                    carrier = selectedCarrier,
+                    cookie = matchedAccount?.cookie.orEmpty(),
+                    onDismiss = { activeClaimWebTarget = null }
+                )
             }
         }
     }
@@ -327,17 +345,14 @@ private fun ClaimWelfareCard(
     onOpenUrl: () -> Unit
 ) {
     val colors = LocalLiquidColors.current
-    val cardBg = colors.glassSurface
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(cardBg)
-            .border(0.5.dp, colors.dividerColor, RoundedCornerShape(14.dp))
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
+    LiquidGlassCard(cornerRadius = 14.dp) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -457,6 +472,7 @@ private fun ClaimWelfareCard(
                     modifier = Modifier.size(12.dp)
                 )
             }
+        }
         }
     }
 }

@@ -34,7 +34,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -85,8 +84,10 @@ import com.iosflow.monitor.ui.theme.LocalLiquidColors
 import com.iosflow.monitor.ui.theme.rememberAdaptiveBottomOrImeInset
 import com.iosflow.monitor.ui.theme.rememberAdaptiveTopInset
 import com.iosflow.monitor.ui.webview.UnicomRiskVerifyDialog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 private val CHINA_PHONE_REGEX = Regex("^1[3-9]\\d{9}$")
@@ -225,43 +226,58 @@ fun AccountEditorSheet(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
-                val out = java.io.ByteArrayOutputStream()
-                val buf = ByteArray(8192)
-                var total = 0
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    total += n
-                    if (total > 15 * 1024 * 1024) {
-                        throw IllegalStateException("抓包文件超过 15MB 上限，请导出单条请求或精简 HAR")
-                    }
-                    out.write(buf, 0, n)
-                }
-                out.toString(Charsets.UTF_8.name())
-            } ?: throw IllegalStateException("无法读取所选文件")
+        isLoggingIn = true
+        validationError = null
+        statusFeedback = "正在后台解析抓包文件…"
+        coroutineScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > 15 * 1024 * 1024) {
+                                throw IllegalStateException("抓包文件超过 15MB 上限，请导出单条请求或精简 HAR")
+                            }
+                            out.write(buf, 0, n)
+                        }
+                        out.toString(Charsets.UTF_8.name())
+                    } ?: throw IllegalStateException("无法读取所选文件")
 
-            val harExtracted = MobileClient.tryExtractCmccEnvelopeFromHarOrJson(bytes)
-            if (harExtracted != null) {
-                rawPasteInput = harExtracted.first
-                MobileClient.tryExtractPhoneFromCmccEnvelope(harExtracted.first)?.let { p ->
-                    if (phone.isBlank()) phone = p
+                    val harExtracted = MobileClient.tryExtractCmccEnvelopeFromHarOrJson(bytes)
+                    if (harExtracted != null) {
+                        val extractedPhone = MobileClient.tryExtractPhoneFromCmccEnvelope(harExtracted.first).orEmpty()
+                        Triple(harExtracted.first, extractedPhone, "已从抓包文件提取移动 App autoLogin 长效凭证，请点下方「保存账号」验证")
+                    } else if (MobileClient.tryParseCmccAutoLoginEnvelope(bytes) != null) {
+                        val cleanBytes = bytes.trim()
+                        val extractedPhone = MobileClient.tryExtractPhoneFromCmccEnvelope(cleanBytes).orEmpty()
+                        Triple(cleanBytes, extractedPhone, "已读取移动 App autoLogin 凭证")
+                    } else {
+                        null
+                    }
                 }
-                validationError = null
-                statusFeedback = "已从抓包文件提取移动 App autoLogin 长效凭证，请点下方「保存账号」验证"
-            } else if (MobileClient.tryParseCmccAutoLoginEnvelope(bytes) != null) {
-                rawPasteInput = bytes.trim()
-                MobileClient.tryExtractPhoneFromCmccEnvelope(bytes)?.let { p ->
-                    if (phone.isBlank()) phone = p
-                }
-                validationError = null
-                statusFeedback = "已读取移动 App autoLogin 凭证"
-            } else {
-                validationError = "未在文件中找到可解密的移动 autoLogin 请求（需在抓包工具中对 client.app.coc.10086.cn 开启 HTTPS 解密）"
             }
-        }.onFailure { err ->
-            validationError = "导入抓包文件失败：${err.message ?: err.javaClass.simpleName}"
+            isLoggingIn = false
+            outcome.onSuccess { triple ->
+                if (triple != null) {
+                    rawPasteInput = triple.first
+                    if (triple.second.isNotBlank() && phone.isBlank()) {
+                        phone = triple.second
+                    }
+                    validationError = null
+                    statusFeedback = triple.third
+                } else {
+                    statusFeedback = null
+                    validationError = "未在文件中找到可解密的移动 autoLogin 请求（需在抓包工具中对 client.app.coc.10086.cn 开启 HTTPS 解密）"
+                }
+            }.onFailure { err ->
+                statusFeedback = null
+                validationError = "导入抓包文件失败：${err.message ?: err.javaClass.simpleName}"
+            }
         }
     }
 
@@ -395,15 +411,24 @@ fun AccountEditorSheet(
                 when (val res = MultiCarrierRepository.queryFlow(candidate)) {
                     is QueryResult.Success -> {
                         isLoggingIn = false
-                        onSave(candidate.copy(cookie = res.snapshot.updatedCookie ?: candidate.cookie))
+                        onSave(
+                            candidate.copy(
+                                cookie = res.snapshot.updatedCookie ?: candidate.cookie,
+                                token = res.snapshot.updatedToken ?: candidate.token
+                            )
+                        )
                     }
                     is QueryResult.Error -> {
                         isLoggingIn = false
+                        val rotatedCandidate = candidate.copy(
+                            cookie = res.updatedCookie?.takeIf { it.isNotBlank() } ?: candidate.cookie,
+                            token = res.updatedToken?.takeIf { it.isNotBlank() } ?: candidate.token
+                        )
                         if (res.authExpired) {
                             validationError = res.message
                         } else {
                             statusFeedback = "提示：${res.message}；已保存凭证"
-                            onSave(candidate)
+                            onSave(rotatedCandidate)
                         }
                     }
                 }
@@ -601,7 +626,9 @@ fun AccountEditorSheet(
         }
     }
 
-    val sheetCanvasBg = if (colors.isDark) Color(0xFF141416) else Color(0xFFF2F2F7)
+    val sheetCanvasBg = colors.glassSurfaceStrong.copy(
+        alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.94f)
+    )
     val maxSheetHeight = (LocalConfiguration.current.screenHeightDp.dp * 0.90f).coerceAtLeast(420.dp)
 
     Dialog(
@@ -1092,13 +1119,15 @@ fun AccountEditorSheet(
                             }
                         )
                         if (rawPasteInput.isNotBlank()) {
-                            val detected = CredentialPasteParser.parse(
-                                rawInput = rawPasteInput,
-                                selectedCarrier = carrier,
-                                fallbackPhone = phone,
-                                existingCookie = cookie,
-                                existingExtraJson = extraJson
-                            )
+                            val detected = remember(rawPasteInput, carrier, phone, cookie, extraJson) {
+                                CredentialPasteParser.parse(
+                                    rawInput = rawPasteInput,
+                                    selectedCarrier = carrier,
+                                    fallbackPhone = phone,
+                                    existingCookie = cookie,
+                                    existingExtraJson = extraJson
+                                )
+                            }
                             StatusNotePill(
                                 text = "智能识别：${detected.previewLabel}",
                                 color = IOS_BLUE

@@ -1,7 +1,9 @@
 package com.iosflow.monitor
 
 import android.app.Application
+import android.app.NotificationManager
 import android.graphics.BitmapFactory
+import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
@@ -108,6 +110,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isBatteryOptIgnored = MutableStateFlow(checkBatteryOptimizationIgnored())
     val isBatteryOptIgnored: StateFlow<Boolean> = _isBatteryOptIgnored.asStateFlow()
 
+    private val _canUseFullScreenIntent = MutableStateFlow(checkCanUseFullScreenIntent())
+    val canUseFullScreenIntent: StateFlow<Boolean> = _canUseFullScreenIntent.asStateFlow()
+
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
@@ -115,8 +120,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var refreshSeq: Int = 0
 
     init {
-        ensureOverlayAndKeepAliveArmed()
-        if (storage.activeAccount != null && !storage.isOverlayRunning.value) {
+        val overlayOwnsInitialPoll = ensureOverlayAndKeepAliveArmed()
+        if (storage.activeAccount != null && !overlayOwnsInitialPoll) {
             refreshActiveAccount()
         }
         viewModelScope.launch {
@@ -130,6 +135,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (res is QueryResult.Success) {
                             storage.recordSnapshot(res.snapshot)
                             storage.setAccountQueryError(secondary.id, null)
+                        } else if (res is QueryResult.Error) {
+                            if (!res.updatedCookie.isNullOrBlank() || !res.updatedToken.isNullOrBlank()) {
+                                storage.updateAccountCookieSilently(
+                                    secondary.id,
+                                    res.updatedCookie.orEmpty(),
+                                    res.updatedToken
+                                )
+                            }
                         }
                     }
                 }
@@ -137,13 +150,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             while (true) {
                 delay(3 * 60_000L)
+                // When FloatWindowService is running, it already handles active polling and secondary keep-alive
+                if (storage.isOverlayRunning.value) continue
                 val activeId = storage.activeAccount?.id
-                if (!storage.isOverlayRunning.value && !_isRefreshing.value) {
+                if (!_isRefreshing.value) {
                     storage.activeAccount?.let { acc ->
                         silentKeepAlive(acc)
                     }
                 }
-                // Keep all non-active China Mobile sessions warm so switching back never expires
+                // Keep all non-active China Mobile sessions warm while app is open without overlay
                 storage.accounts.value
                     .filter { it.id != activeId && KeepAliveCookieInspector.hasMobileKeepAliveMaterial(it) }
                     .forEach { acc ->
@@ -151,18 +166,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             val outcome = MultiCarrierRepository.withAccountLock(acc.id) {
                                 val resolved = MultiCarrierRepository.resolveEffectiveAccount(acc)
                                 val res = MobileClient.keepAliveSession(resolved)
-                                if (!res.updatedCookie.isNullOrBlank()) {
+                                if (!res.updatedCookie.isNullOrBlank() || !res.updatedToken.isNullOrBlank()) {
                                     MultiCarrierRepository.recordCredentialRotation(
                                         accountId = acc.id,
                                         previousCookie = resolved.cookie,
                                         updatedCookie = res.updatedCookie,
-                                        previousToken = resolved.token
+                                        previousToken = resolved.token,
+                                        updatedToken = res.updatedToken
                                     )
                                 }
                                 res
                             }
-                            if (!outcome.updatedCookie.isNullOrBlank()) {
-                                storage.updateAccountCookieSilently(acc.id, outcome.updatedCookie)
+                            if (!outcome.updatedCookie.isNullOrBlank() || !outcome.updatedToken.isNullOrBlank()) {
+                                storage.updateAccountCookieSilently(
+                                    acc.id,
+                                    outcome.updatedCookie.orEmpty(),
+                                    outcome.updatedToken
+                                )
                             }
                             if (outcome.alive) {
                                 storage.recordBackgroundHeartbeat(acc.id, ssoRenewed = outcome.ssoRenewed)
@@ -200,6 +220,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 is QueryResult.Error -> {
+                    if (!result.updatedCookie.isNullOrBlank() || !result.updatedToken.isNullOrBlank()) {
+                        storage.updateAccountCookieSilently(
+                            account.id,
+                            result.updatedCookie.orEmpty(),
+                            result.updatedToken
+                        )
+                    }
                     if (result.authExpired) {
                         storage.setAccountQueryError(account.id, result.message)
                     }
@@ -217,18 +244,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshPermissions() {
         _hasOverlayPermission.value = checkOverlayPermission()
         _isBatteryOptIgnored.value = checkBatteryOptimizationIgnored()
+        _canUseFullScreenIntent.value = checkCanUseFullScreenIntent()
     }
 
-    fun ensureOverlayAndKeepAliveArmed() {
+    fun ensureOverlayAndKeepAliveArmed(): Boolean {
         KeepAliveScheduler.ensureScheduled(appContext)
         refreshPermissions()
+        if (storage.isOverlayRunning.value) return true
         if (storage.isOverlayDesired() &&
-            !storage.isOverlayRunning.value &&
             _hasOverlayPermission.value &&
             storage.activeAccount != null
         ) {
-            runCatching { FloatWindowService.start(appContext) }
+            return runCatching { FloatWindowService.start(appContext) }.isSuccess
         }
+        return false
     }
 
     private fun checkOverlayPermission(): Boolean {
@@ -240,6 +269,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return pm?.isIgnoringBatteryOptimizations(appContext.packageName) ?: false
     }
 
+    private fun checkCanUseFullScreenIntent(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val nm = appContext.getSystemService(NotificationManager::class.java)
+            nm?.canUseFullScreenIntent() ?: true
+        } else {
+            true
+        }
+    }
+
     fun clearToast() {
         _toastMessage.value = null
     }
@@ -248,14 +286,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         storage.setActiveAccount(id)
         val cached = storage.latestByAccount.value[id]
         val isStale = cached == null || (System.currentTimeMillis() - cached.queryTimeMillis >= 45_000L)
-        if (isStale) {
-            refreshActiveAccount()
-        }
         if (storage.isOverlayRunning.value) {
-            FloatWindowService.sendAction(appContext, FloatWindowService.ACTION_APPLY_SETTINGS)
             if (isStale) {
                 FloatWindowService.sendAction(appContext, FloatWindowService.ACTION_REFRESH_NOW)
             }
+        } else if (isStale) {
+            refreshActiveAccount()
         }
     }
 
@@ -266,21 +302,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (isNewOrActive) {
             storage.setActiveAccount(account.id)
         }
+        KeepAliveScheduler.ensureScheduled(appContext)
         val safeName = RedactedLogFormatter.redact(account.name.ifBlank { account.carrier.shortName })
         _toastMessage.value = "已保存账号「$safeName」"
     }
 
     fun deleteAccount(account: CarrierAccount) {
         storage.deleteAccount(account.id)
+        if (storage.isOverlayRunning.value) {
+            if (storage.accounts.value.isEmpty()) {
+                FloatWindowService.stop(appContext)
+            } else {
+                FloatWindowService.sendAction(appContext, FloatWindowService.ACTION_APPLY_SETTINGS)
+            }
+        }
         val safeName = RedactedLogFormatter.redact(account.name.ifBlank { account.carrier.shortName })
         _toastMessage.value = "已删除账号「$safeName」"
     }
 
     fun testAccount(account: CarrierAccount) {
         storage.setActiveAccount(account.id)
-        refreshAccount(account)
         if (storage.isOverlayRunning.value) {
             FloatWindowService.sendAction(appContext, FloatWindowService.ACTION_REFRESH_NOW)
+        } else {
+            refreshAccount(account)
+        }
+    }
+
+    fun refreshSingleAccount(account: CarrierAccount) {
+        if (storage.activeAccountId.value == account.id && storage.isOverlayRunning.value) {
+            FloatWindowService.sendAction(appContext, FloatWindowService.ACTION_REFRESH_NOW)
+        } else {
+            refreshAccount(account)
         }
     }
 
@@ -293,20 +346,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val outcome = MultiCarrierRepository.withAccountLock(account.id) {
                         val resolved = MultiCarrierRepository.resolveEffectiveAccount(account)
                         val res = MobileClient.keepAliveSession(resolved)
-                        if (!res.updatedCookie.isNullOrBlank()) {
+                        if (!res.updatedCookie.isNullOrBlank() || !res.updatedToken.isNullOrBlank()) {
                             MultiCarrierRepository.recordCredentialRotation(
                                 accountId = account.id,
                                 previousCookie = resolved.cookie,
                                 updatedCookie = res.updatedCookie,
-                                previousToken = resolved.token
+                                previousToken = resolved.token,
+                                updatedToken = res.updatedToken
                             )
                         }
                         res
                     }
+                    if (!outcome.updatedCookie.isNullOrBlank() || !outcome.updatedToken.isNullOrBlank()) {
+                        storage.updateAccountCookieSilently(
+                            account.id,
+                            outcome.updatedCookie.orEmpty(),
+                            outcome.updatedToken
+                        )
+                    }
                     if (outcome.alive) {
-                        if (!outcome.updatedCookie.isNullOrBlank()) {
-                            storage.updateAccountCookieSilently(account.id, outcome.updatedCookie)
-                        }
                         storage.recordBackgroundHeartbeat(account.id, ssoRenewed = outcome.ssoRenewed)
                         storage.setAccountQueryError(account.id, null)
                         val note = outcome.channelNote.ifBlank { "在线" }
@@ -321,6 +379,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _toastMessage.value = "「$displayTitle」长效保活检测通过"
                     }
                     is QueryResult.Error -> {
+                        if (!result.updatedCookie.isNullOrBlank() || !result.updatedToken.isNullOrBlank()) {
+                            storage.updateAccountCookieSilently(
+                                account.id,
+                                result.updatedCookie.orEmpty(),
+                                result.updatedToken
+                            )
+                        }
                         storage.setAccountQueryError(account.id, result.message)
                         _toastMessage.value = "保活检测失败：${RedactedLogFormatter.redact(result.message)}"
                     }
@@ -369,6 +434,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 okCount++
                             }
                             is QueryResult.Error -> {
+                                if (!res.updatedCookie.isNullOrBlank() || !res.updatedToken.isNullOrBlank()) {
+                                    storage.updateAccountCookieSilently(
+                                        acc.id,
+                                        res.updatedCookie.orEmpty(),
+                                        res.updatedToken
+                                    )
+                                }
                                 storage.setAccountQueryError(acc.id, res.message)
                                 storage.appendErrorCacheLog(
                                     carrierName = acc.carrier.shortName,
@@ -411,6 +483,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     is QueryResult.Error -> {
+                        if (!result.updatedCookie.isNullOrBlank() || !result.updatedToken.isNullOrBlank()) {
+                            storage.updateAccountCookieSilently(
+                                account.id,
+                                result.updatedCookie.orEmpty(),
+                                result.updatedToken
+                            )
+                        }
                         storage.setAccountQueryError(account.id, result.message)
                         storage.setDiagnosticLog(
                             "[${account.carrier.displayName}] 查询失败: ${result.message}\n${result.rawDiagnostic}"
@@ -529,19 +608,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateSettings(transform: (MonitorSettings) -> MonitorSettings) {
         storage.updateSettings(transform)
-        if (storage.isOverlayRunning.value) {
-            FloatWindowService.sendAction(appContext, FloatWindowService.ACTION_APPLY_SETTINGS)
-        }
     }
 
     fun resetOverlayPosition() {
         updateSettings { it.copy(floatX = 40, floatY = 220) }
+        if (storage.isOverlayRunning.value) {
+            FloatWindowService.sendAction(appContext, FloatWindowService.ACTION_APPLY_SETTINGS)
+        }
         _toastMessage.value = "已重置悬浮窗位置"
     }
 
     fun setPackageCategoryOverride(rawTitle: String, category: BucketCategory?) {
         val accId = storage.activeAccountId.value ?: storage.activeAccount?.id ?: return
         storage.setPackageCategoryOverride(accId, rawTitle, category)
+        if (storage.isOverlayRunning.value) {
+            FloatWindowService.sendAction(appContext, FloatWindowService.ACTION_APPLY_SETTINGS)
+        }
     }
 
     fun updateAccountCookieSilently(accountId: String, newCookie: String, newToken: String? = null) {
@@ -563,26 +645,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearCustomWallpaper() {
         storage.clearCustomWallpaper()
-        if (storage.isOverlayRunning.value) {
-            FloatWindowService.sendAction(appContext, FloatWindowService.ACTION_APPLY_SETTINGS)
-        }
         _toastMessage.value = "已清除自定义主题壁纸"
     }
 
     fun deleteGalleryImage(fileName: String) {
         storage.deleteGalleryImage(fileName)
-        if (storage.isOverlayRunning.value) {
-            FloatWindowService.sendAction(appContext, FloatWindowService.ACTION_APPLY_SETTINGS)
-        }
         _toastMessage.value = "已从图库移除图片"
     }
 
     fun rotateRandomGalleryWallpaper(silent: Boolean = false) {
         val picked = storage.pickRandomGalleryImage()
         if (picked != null) {
-            if (storage.isOverlayRunning.value) {
-                FloatWindowService.sendAction(appContext, FloatWindowService.ACTION_APPLY_SETTINGS)
-            }
             if (!silent) {
                 _toastMessage.value = "已随机切换图库壁纸"
             }
@@ -593,9 +666,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearCustomSticker() {
         storage.clearCustomSticker()
-        if (storage.isOverlayRunning.value) {
-            FloatWindowService.sendAction(appContext, FloatWindowService.ACTION_APPLY_SETTINGS)
-        }
         _toastMessage.value = "已恢复主题默认挂件"
     }
 

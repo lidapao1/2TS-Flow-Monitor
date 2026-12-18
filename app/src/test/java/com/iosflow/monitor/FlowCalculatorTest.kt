@@ -195,6 +195,52 @@ class FlowCalculatorTest {
     }
 
     @Test
+    fun computeValueBucketSessionDeltas_isolatesActivePackAcrossValueClonesAndSpillover() {
+        val packTitle = "30GB行业应用流量包 · 国内通用流量"
+        val packCap = 30720.0
+        val baseItems = buildList {
+            repeat(10) { add(SubPackageItem(packTitle, BucketCategory.DOMESTIC, usedMb = packCap, remainMb = 0.0, totalMb = packCap)) }
+            add(SubPackageItem(packTitle, BucketCategory.DOMESTIC, usedMb = 12288.0, remainMb = packCap - 12288.0, totalMb = packCap))
+            repeat(83) { add(SubPackageItem(packTitle, BucketCategory.DOMESTIC, usedMb = 0.0, remainMb = packCap, totalMb = packCap)) }
+        }
+        val activePack = SubPackageItem(packTitle, BucketCategory.DOMESTIC, usedMb = 19281.92, remainMb = packCap - 19281.92, totalMb = packCap)
+        val exhaustedPacks = List(10) {
+            SubPackageItem(packTitle, BucketCategory.DOMESTIC, usedMb = packCap, remainMb = 0.0, totalMb = packCap)
+        }
+        val unusedPacks = List(83) {
+            SubPackageItem(packTitle, BucketCategory.DOMESTIC, usedMb = 0.0, remainMb = packCap, totalMb = packCap)
+        }
+        val currItems = unusedPacks + listOf(activePack) + exhaustedPacks
+
+        val base = makeSnapshot(accountId = "cmcc1", time = 1_000L, domUsed = 319488.0, dirUsed = 0.0, items = baseItems)
+        val curr = makeSnapshot(accountId = "cmcc1", time = 2_000L, domUsed = 326481.92, dirUsed = 0.0, items = currItems)
+
+        val valueDeltas = FlowCalculator.computeValueBucketSessionDeltas(base, curr)
+        // Simulate Compose remember(allItems) retaining distinct SubPackageItem object instances with equal values
+        val cachedUiItems = currItems.map { it.copy() }
+        assertEquals(1, cachedUiItems.distinct().sumOf { valueDeltas[it]?.changedItemCount ?: 0 })
+        assertEquals(6993.92, valueDeltas[activePack.copy()]?.totalDeltaMb ?: 0.0, 0.01)
+        assertEquals(0.0, exhaustedPacks.distinct().sumOf { valueDeltas[it]?.totalDeltaMb ?: 0.0 }, 0.001)
+        assertEquals(0.0, unusedPacks.distinct().sumOf { valueDeltas[it]?.totalDeltaMb ?: 0.0 }, 0.001)
+        assertEquals(1, FlowCalculator.filterChangedSubPackages(cachedUiItems, valueDeltas).size)
+
+        // Spillover: active pack #11 finishes exhausting (+18432 MB) and pack #12 consumes +2048 MB
+        val newlyExhausted = SubPackageItem(packTitle, BucketCategory.DOMESTIC, usedMb = packCap, remainMb = 0.0, totalMb = packCap)
+        val spillPack = SubPackageItem(packTitle, BucketCategory.DOMESTIC, usedMb = 2048.0, remainMb = packCap - 2048.0, totalMb = packCap)
+        val spillCurr = makeSnapshot(
+            accountId = "cmcc1",
+            time = 3_000L,
+            domUsed = 339968.0,
+            dirUsed = 0.0,
+            items = exhaustedPacks + listOf(newlyExhausted, spillPack) + unusedPacks.drop(1)
+        )
+        val spillDeltas = FlowCalculator.computeValueBucketSessionDeltas(base, spillCurr)
+        assertEquals(2, spillCurr.items.distinct().sumOf { spillDeltas[it]?.changedItemCount ?: 0 })
+        assertEquals(2, FlowCalculator.filterChangedSubPackages(spillCurr.items, spillDeltas).size)
+        assertEquals(20480.0, spillCurr.items.distinct().sumOf { spillDeltas[it]?.totalDeltaMb ?: 0.0 }, 0.01)
+    }
+
+    @Test
     fun formatSessionBurnRate_handlesShortElapsedAndComputesHourlyRate() {
         assertNull(FlowCalculator.formatSessionBurnRate(1_000L, 60_000L, 50.0)) // < 2 min
         assertNull(FlowCalculator.formatSessionBurnRate(1_000L, 600_000L, 0.5)) // < 1 MB

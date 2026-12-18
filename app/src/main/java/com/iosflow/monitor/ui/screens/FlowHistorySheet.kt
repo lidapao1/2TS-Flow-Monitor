@@ -112,7 +112,7 @@ fun FlowHistorySheet(
     var filterIdx by remember { mutableIntStateOf(0) }
     var tabMode by remember { mutableIntStateOf(0) }
     var showClearConfirm by remember { mutableStateOf(false) }
-    val todayKey = remember { FlowStorage.formatDateKey(System.currentTimeMillis()) }
+    val todayKey = remember(dailyStats.size, history.size) { FlowStorage.formatDateKey(System.currentTimeMillis()) }
     val jumpCount = remember(history) { history.count { it.stepJumpMb > 0.01 } }
     val freeCount = remember(history) { history.count { it.stepFreeMb > 0.01 } }
     val filteredHistory = remember(history, filterIdx) {
@@ -123,7 +123,7 @@ fun FlowHistorySheet(
         }
     }
 
-    val barBg = colors.glassSurfaceStrong
+    val barBg = colors.glassSurfaceStrong.copy(alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.88f))
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -161,14 +161,17 @@ fun FlowHistorySheet(
                             .padding(vertical = 6.dp, horizontal = 2.dp)
                     )
                     Column(
-                        modifier = Modifier.align(Alignment.Center),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(horizontal = 64.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
                             text = "跳点与免流历史",
                             color = colors.textPrimary,
                             fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
                         )
                         Text(
                             text = accountDisplayTitle,
@@ -775,14 +778,17 @@ private fun HistoryTimelineCard(entry: FlowHistoryEntry) {
     val colors = LocalLiquidColors.current
     val fmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(15.dp))
-            .background(colors.glassSurfaceStrong)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+    LiquidGlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 15.dp,
+        strong = true
     ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -843,6 +849,7 @@ private fun HistoryTimelineCard(entry: FlowHistoryEntry) {
             overflow = TextOverflow.Ellipsis,
             style = TextStyle(fontFeatureSettings = "tnum")
         )
+        }
     }
 }
 
@@ -997,7 +1004,7 @@ private fun DailyLedgerBarChartCard(stats: List<DailyFlowStat>) {
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = if (stats.size <= 1) Arrangement.Center else Arrangement.SpaceBetween
             ) {
                 Text(
                     text = stats.firstOrNull()?.dateKey?.takeLast(5).orEmpty(),
@@ -1011,11 +1018,13 @@ private fun DailyLedgerBarChartCard(stats: List<DailyFlowStat>) {
                         fontSize = 10.5.sp
                     )
                 }
-                Text(
-                    text = stats.lastOrNull()?.dateKey?.takeLast(5).orEmpty(),
-                    color = colors.textTertiary,
-                    fontSize = 10.5.sp
-                )
+                if (stats.size > 1) {
+                    Text(
+                        text = stats.lastOrNull()?.dateKey?.takeLast(5).orEmpty(),
+                        color = colors.textTertiary,
+                        fontSize = 10.5.sp
+                    )
+                }
             }
         }
     }
@@ -1030,14 +1039,17 @@ private fun DailyLedgerRowCard(
     val totalDay = stat.domesticDeltaMb + stat.freeDeltaMb
     val ratePct = if (totalDay > 0.001) (stat.freeDeltaMb / totalDay) * 100.0 else 0.0
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(15.dp))
-            .background(colors.glassSurfaceStrong)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+    LiquidGlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 15.dp,
+        strong = true
     ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1091,6 +1103,7 @@ private fun DailyLedgerRowCard(
                 fontWeight = FontWeight.SemiBold,
                 style = TextStyle(fontFeatureSettings = "tnum")
             )
+        }
         }
     }
 }

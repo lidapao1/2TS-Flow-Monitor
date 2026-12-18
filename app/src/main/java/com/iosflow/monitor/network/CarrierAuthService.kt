@@ -1,17 +1,14 @@
 package com.iosflow.monitor.network
 
-import android.graphics.BitmapFactory
-import android.os.Build
+import com.iosflow.monitor.data.FlowCalculator
 import com.iosflow.monitor.model.Carrier
 import com.iosflow.monitor.model.DirectLoginResult
 import com.iosflow.monitor.model.NativeSliderChallenge
 import com.iosflow.monitor.model.NativeSliderTrackPoint
 import com.iosflow.monitor.model.SmsSendResult
-import com.iosflow.monitor.model.UnicomRiskChallenge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.ConnectionSpec
 import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -19,81 +16,26 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.nio.charset.StandardCharsets
-import java.security.KeyFactory
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.security.spec.X509EncodedKeySpec
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
-import java.util.Base64
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import javax.crypto.Cipher
-import javax.crypto.spec.SecretKeySpec
 
 object CarrierAuthService {
 
-    private const val UNICOM_M_BASE = "https://m.client.10010.com"
-    private const val UNICOM_XHM_BASE = "https://loginxhm.10010.com"
-    private const val UNICOM_SEND_SMS_PATH = "/mobileService/sendRadomNum.htm"
-    private const val UNICOM_LOGIN_SMS_PATH = "/mobileService/radomLogin.htm"
-    private const val UNICOM_LOGIN_PWD_PATH = "/mobileService/login.htm"
-    private const val UNICOM_ONLINE_URL = "https://m.client.10010.com/mobileService/onLine.htm"
-    const val UNICOM_ANDROID_VERSION = "android@13.0300"
-    const val UNICOM_DEFAULT_APP_ID = "ChinaunicomMobileBusiness"
-    private const val UNICOM_RISK_ORIGIN = "https://img.client.10010.com"
-    private const val UNICOM_RISK_PATH = "/loginRisk/index.html"
+    const val UNICOM_ANDROID_VERSION = UnicomAuthClient.UNICOM_ANDROID_VERSION
+    const val UNICOM_DEFAULT_APP_ID = UnicomAuthClient.UNICOM_DEFAULT_APP_ID
+
+    const val TELECOM_V2_QUERY_HOST = TelecomAuthClient.TELECOM_V2_QUERY_HOST
+    const val TELECOM_V2_CLIENT_TYPE = TelecomAuthClient.TELECOM_V2_CLIENT_TYPE
+    const val TELECOM_V2_SOURCE = TelecomAuthClient.TELECOM_V2_SOURCE
+    const val TELECOM_V2_SOURCE_PASSWORD = TelecomAuthClient.TELECOM_V2_SOURCE_PASSWORD
+    const val TELECOM_V2_SHOP_ID = TelecomAuthClient.TELECOM_V2_SHOP_ID
+
     private const val CHALLENGE_TTL_MS = 5 * 60_000L
-    private const val UNICOM_PUBLIC_KEY_B64 =
-        "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDc+CZK9bBA9IU+gZUOc6FUGu7yO9WpTNB0PzmgFBh96Mg1WrovD1oqZ+eIF4LjvxKXGOdI79JRdve9NPhQo07+uqGQgE4imwNnRx7PFtCRryiIEcUoavuNtuRVoBAm6qdB0SrctgaqGfLgKvZHOnwTjyNqjBUxzMeQlEC2czEMSwIDAQAB"
-
-    private data class PendingUnicomChallenge(
-        val action: String,
-        val phone: String,
-        val targetUrl: String,
-        val fallbackUrl: String?,
-        val deviceId: String,
-        val ua: String,
-        val fields: LinkedHashMap<String, String>,
-        val cookie: String,
-        val createdAt: Long
-    )
-
-    private val pendingChallenges = ConcurrentHashMap<String, PendingUnicomChallenge>()
-
-    fun unicomAndroidUa(version: String = UNICOM_ANDROID_VERSION, desmobile: String = ""): String {
-        return "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; ${Build.MODEL} Build/AP3A; wv) " +
-            "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/130.0.0.0 Mobile Safari/537.36; " +
-            "unicom{version:$version,desmobile:$desmobile};" +
-            "devicetype{deviceBrand:${Build.MANUFACTURER},deviceModel:${Build.MODEL}};{yw_code:}"
-    }
-
-    fun unicomDeviceId(seedPhone: String = ""): String {
-        val raw = "unicom|${Build.MANUFACTURER}|${Build.MODEL}|${seedPhone.trim()}"
-        val digest = MessageDigest.getInstance("MD5").digest(raw.toByteArray(StandardCharsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
-    }
-
-    private const val TELECOM_LOGIN_URL = "https://appgologin.189.cn:9031/login/client/userLoginNormal"
-    private val TELECOM_V2_LOGIN_HOSTS = listOf(
-        "https://appgologinsz.189.cn",
-        "https://appgologin.189.cn:9031"
-    )
-    const val TELECOM_V2_QUERY_HOST = "https://appfuwuhd.189.cn"
-    const val TELECOM_V2_CLIENT_TYPE = "#13.4.0#channel50#iPhone 11 Pro Max#"
-    const val TELECOM_V2_SOURCE = "120002"
-    const val TELECOM_V2_SOURCE_PASSWORD = "TiqmIZ"
-    const val TELECOM_V2_SHOP_ID = "20004"
-    private const val TELECOM_UA = "P216010901"
-    private const val TELECOM_CLIENT_TYPE = "#12.2.0#channel50#iPhone 14 Pro#"
-    private const val TELECOM_SHOP_ID = "20002"
-    private const val TELECOM_SOURCE = "110003"
-    private const val TELECOM_SOURCE_PASSWORD = "Sid98s"
-    private const val TELECOM_PUBLIC_KEY_B64 =
-        "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDBkLT15ThVgz6/NOl6s8GNPofdWzWbCkWnkaAm7O2LjkM1H7dMvzkiqdxU02jamGRHLX/ZNMCXHnPcW/sDhiFCBN18qFvy8g6VYb9QtroI09e176s+ZCtiv7hbin2cCTj99iUpnEloZm19lwHyo69u5UMiPMpq0/XKBO8lYhN/gwIDAQAB"
 
     private const val MOBILE_LOGIN_HOST = "https://login.10086.cn"
     private const val MOBILE_BACK_URL = "https://shop.10086.cn/i/?f=packremainqry"
@@ -131,14 +73,7 @@ object CarrierAuthService {
         val createdAt: Long = System.currentTimeMillis()
     )
 
-    private data class TelecomSmsSession(
-        val uid: String,
-        val preKey: String,
-        val isct: String,
-        val createdAt: Long = System.currentTimeMillis()
-    )
-
-    private data class PendingNativeSlider(
+    internal data class PendingNativeSlider(
         val verificationId: String,
         val carrier: Carrier,
         val phone: String,
@@ -158,57 +93,72 @@ object CarrierAuthService {
         val createdAt: Long = System.currentTimeMillis()
     )
 
-    private val telecomSmsSessions = ConcurrentHashMap<String, TelecomSmsSession>()
     private val pendingSliders = ConcurrentHashMap<String, PendingNativeSlider>()
     private val mobileWebSmsSessions = ConcurrentHashMap<String, MobileWebSmsSession>()
     private val mobileH5SmsSessions = ConcurrentHashMap<String, MobileH5SmsSession>()
 
     private val JSON_MEDIA_TYPE = "application/json; charset=UTF-8".toMediaType()
-    private val ALPHANUMERIC_CHARS = ('0'..'9') + ('a'..'z') + ('A'..'Z')
-    private val secureRandom = SecureRandom()
 
-    private val telecomHttpClient: OkHttpClient
-        get() = telecomClient()
+    // =========================================================================
+    // 中国联通 / 中国电信 委托入口（保持对外 API 与常量 100% 兼容）
+    // =========================================================================
 
-    fun telecomClient(): OkHttpClient = HttpClientProvider.derivedClient("telecom_tls") {
-        connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.COMPATIBLE_TLS))
+    fun unicomAndroidUa(version: String = UNICOM_ANDROID_VERSION, desmobile: String = ""): String =
+        UnicomAuthClient.unicomAndroidUa(version, desmobile)
+
+    fun unicomDeviceId(seedPhone: String = ""): String =
+        UnicomAuthClient.unicomDeviceId(seedPhone)
+
+    fun telecomClient(): OkHttpClient =
+        TelecomAuthClient.telecomClient()
+
+    fun transNumber(input: String, encode: Boolean = true): String =
+        TelecomAuthClient.transNumber(input, encode)
+
+    suspend fun sendUnicomSms(
+        phone: String,
+        verificationId: String? = null,
+        resultToken: String? = null
+    ): SmsSendResult = UnicomAuthClient.sendUnicomSms(phone, verificationId, resultToken)
+
+    suspend fun loginUnicomSms(
+        phone: String,
+        smsCode: String,
+        verificationId: String? = null,
+        resultToken: String? = null
+    ): DirectLoginResult = UnicomAuthClient.loginUnicomSms(phone, smsCode, verificationId, resultToken)
+
+    suspend fun loginUnicomPassword(
+        phone: String,
+        appPassword: String,
+        verificationId: String? = null,
+        resultToken: String? = null
+    ): DirectLoginResult = UnicomAuthClient.loginUnicomPassword(phone, appPassword, verificationId, resultToken)
+
+    suspend fun requestTelecomAppSms(phone: String): SmsSendResult =
+        TelecomAuthClient.requestTelecomAppSms(phone)
+
+    suspend fun loginTelecomAppSms(phone: String, smsCode: String): DirectLoginResult =
+        TelecomAuthClient.loginTelecomAppSms(phone, smsCode)
+
+    suspend fun loginTelecomPassword(phone: String, servicePassword: String): DirectLoginResult =
+        TelecomAuthClient.loginTelecomPassword(phone, servicePassword)
+
+    internal fun registerPendingSliderInternal(slider: PendingNativeSlider) {
+        pendingSliders[slider.verificationId] = slider
     }
 
-    fun transNumber(input: String, encode: Boolean = true): String {
-        val delta = if (encode) 2 else -2
-        val sb = StringBuilder(input.length)
-        for (c in input) {
-            sb.append(Char((c.code + delta) and 0xFFFF))
-        }
-        return sb.toString()
-    }
+    internal fun pendingSliderCountForTest(): Int = pendingSliders.size
 
-    private fun buildUnicomV13Fields(deviceId: String): LinkedHashMap<String, String> {
-        val dev = if (deviceId.length >= 24) deviceId else deviceId.padEnd(32, '0')
-        return LinkedHashMap<String, String>().apply {
-            put("appId", UNICOM_DEFAULT_APP_ID)
-            put("version", UNICOM_ANDROID_VERSION)
-            put("deviceId", dev)
-            put("deviceCode", dev)
-            put("androidId", dev.substring(8, 24))
-            put("deviceBrand", Build.MANUFACTURER)
-            put("deviceModel", Build.MODEL)
-            put("deviceOS", "android${Build.VERSION.RELEASE}")
-            put("keyVersion", "2")
-            put("isFirstInstall", "1")
-            put("netWay", "5G")
-            put("provinceChanel", "general")
-        }
-    }
-
-    private fun pruneExpiredChallenges() {
-        val now = System.currentTimeMillis()
-        pendingChallenges.entries.removeIf { now - it.value.createdAt > CHALLENGE_TTL_MS }
+    internal fun pruneExpiredChallengesInternal(now: Long = System.currentTimeMillis()) {
+        UnicomAuthClient.pruneExpiredChallenges(now)
+        TelecomAuthClient.pruneExpiredSessions(now)
         pendingSliders.entries.removeIf { now - it.value.createdAt > CHALLENGE_TTL_MS }
-        telecomSmsSessions.entries.removeIf { now - it.value.createdAt > 15 * 60_000L }
         mobileWebSmsSessions.entries.removeIf { now - it.value.createdAt > MOBILE_WEB_SMS_SESSION_TTL_MS }
         mobileH5SmsSessions.entries.removeIf { now - it.value.createdAt > MOBILE_H5_SMS_SESSION_TTL_MS }
     }
+
+    private fun pruneExpiredChallenges() = pruneExpiredChallengesInternal()
 
     fun activeMobileSmsChannelForPhone(phone: String): String? {
         val cleanPhone = phone.trim()
@@ -259,695 +209,6 @@ object CarrierAuthService {
         }
     }
 
-    private fun isValidRiskUrl(url: String): Boolean {
-        return url.startsWith("$UNICOM_RISK_ORIGIN$UNICOM_RISK_PATH")
-    }
-
-    private data class UnicomPostResponse(
-        val httpCode: Int,
-        val body: String,
-        val json: JSONObject?,
-        val mergedCookie: String,
-        val usedUrl: String
-    )
-
-    private fun postUnicomFormWithFallback(
-        primaryUrl: String,
-        fallbackUrl: String?,
-        fields: Map<String, String>,
-        cookie: String,
-        ua: String
-    ): UnicomPostResponse {
-        fun execOnce(url: String): UnicomPostResponse {
-            val formBuilder = FormBody.Builder()
-            fields.forEach { (k, v) -> formBuilder.add(k, v) }
-            val req = Request.Builder()
-                .url(url)
-                .post(formBuilder.build())
-                .header("User-Agent", ua)
-                .header("Cookie", cookie)
-                .header("Accept", "application/json, text/plain, */*")
-                .header("Accept-Language", "zh-CN,zh-Hans;q=0.9")
-                .build()
-            HttpClientProvider.client.newCall(req).execute().use { resp ->
-                val text = resp.body?.string().orEmpty()
-                val nextCookie = HttpClientProvider.mergeCookies(cookie, resp.headers("Set-Cookie"))
-                val json = runCatching { JSONObject(text) }.getOrNull()
-                return UnicomPostResponse(resp.code, text, json, nextCookie, url)
-            }
-        }
-
-        val first = runCatching { execOnce(primaryUrl) }.getOrElse { err ->
-            if (!fallbackUrl.isNullOrBlank()) {
-                return execOnce(fallbackUrl)
-            }
-            throw err
-        }
-        val firstCode = first.json?.optString("code", "").orEmpty()
-        val shouldRetryFallback = !fallbackUrl.isNullOrBlank() &&
-            (first.json == null || first.httpCode !in 200..299 || firstCode == "2")
-        if (shouldRetryFallback) {
-            runCatching { execOnce(fallbackUrl!!) }.getOrNull()?.let { second ->
-                if (second.json != null && second.httpCode in 200..299) {
-                    return second
-                }
-            }
-        }
-        return first
-    }
-
-    suspend fun sendUnicomSms(
-        phone: String,
-        verificationId: String? = null,
-        resultToken: String? = null
-    ): SmsSendResult = withContext(Dispatchers.IO) {
-        val cleanPhone = phone.trim()
-        if (cleanPhone.length != 11 || !cleanPhone.all { it.isDigit() }) {
-            return@withContext SmsSendResult.Failed("请输入有效的 11 位手机号码")
-        }
-
-        try {
-            pruneExpiredChallenges()
-            val pending = if (!verificationId.isNullOrBlank()) pendingChallenges.remove(verificationId) else null
-            val deviceId: String
-            val ua: String
-            val fields: LinkedHashMap<String, String>
-            val cookieHeader: String
-            val primaryUrl: String
-            val fallbackUrl: String?
-
-            if (pending != null && !resultToken.isNullOrBlank()) {
-                deviceId = pending.deviceId
-                ua = pending.ua
-                fields = LinkedHashMap(pending.fields).apply { put("resultToken", resultToken) }
-                cookieHeader = pending.cookie
-                primaryUrl = pending.targetUrl
-                fallbackUrl = pending.fallbackUrl
-            } else {
-                deviceId = unicomDeviceId(cleanPhone)
-                ua = unicomAndroidUa(UNICOM_ANDROID_VERSION)
-                val encryptedPhone = rsaEncrypt(cleanPhone + randomDigits(6), UNICOM_PUBLIC_KEY_B64)
-                fields = buildUnicomV13Fields(deviceId).apply {
-                    put("mobile", encryptedPhone)
-                    put("send_flag", "")
-                    put("loginCodeLen", "6")
-                }
-                cookieHeader = "devicedId=$deviceId"
-                primaryUrl = "$UNICOM_XHM_BASE$UNICOM_SEND_SMS_PATH"
-                fallbackUrl = "$UNICOM_M_BASE$UNICOM_SEND_SMS_PATH"
-            }
-
-            val resp = postUnicomFormWithFallback(primaryUrl, fallbackUrl, fields, cookieHeader, ua)
-            if (resp.httpCode !in 200..299) {
-                return@withContext SmsSendResult.Failed(
-                    "HTTP ${resp.httpCode} 发送失败（可点下方「去联通App取码」）"
-                )
-            }
-
-            val json = resp.json
-                ?: return@withContext SmsSendResult.Failed(
-                    "发送失败：接口返回非 JSON（可点下方「去联通App取码」）"
-                )
-
-            val rspCode = json.optString("rsp_code", "")
-            val code = json.optString("code", "")
-            if (code == "ECS99998" || code == "ECS99999") {
-                val type = json.optString("type", "")
-                val verifyUrl = json.optString("url", "")
-                val errMsg = json.optString("rsp_desc")
-                    .ifBlank { json.optString("dsc") }
-                    .ifBlank { "联通要求完成安全验证" }
-                if (type == "4") {
-                    return@withContext SmsSendResult.Failed(
-                        "联通要求在中国联通 App 内完成人脸验证，请点击「去联通取码」到官方 App 发送验证码"
-                    )
-                }
-                if (isValidRiskUrl(verifyUrl)) {
-                    val challengeId = UUID.randomUUID().toString()
-                    pendingChallenges[challengeId] = PendingUnicomChallenge(
-                        action = "send_sms",
-                        phone = cleanPhone,
-                        targetUrl = resp.usedUrl,
-                        fallbackUrl = null,
-                        deviceId = deviceId,
-                        ua = ua,
-                        fields = fields,
-                        cookie = resp.mergedCookie,
-                        createdAt = System.currentTimeMillis()
-                    )
-                    return@withContext SmsSendResult.NeedRiskVerify(
-                        challenge = UnicomRiskChallenge(
-                            verificationId = challengeId,
-                            url = verifyUrl,
-                            contextJson = resp.body,
-                            action = "send_sms"
-                        ),
-                        message = errMsg
-                    )
-                }
-                return@withContext SmsSendResult.Failed("$errMsg（建议点「去联通取码」）")
-            }
-
-            if (rspCode == "0000" || code == "0") {
-                SmsSendResult.Sent("验证码已发送至 $cleanPhone，请注意查收")
-            } else {
-                val errDesc = json.optString("rsp_desc")
-                    .ifBlank { json.optString("desc") }
-                    .ifBlank { json.optString("dsc") }
-                    .ifBlank { "发送失败" }
-                SmsSendResult.Failed(
-                    "$errDesc（可点「去联通取码」打开联通 App 获取短信验证码）"
-                )
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            SmsSendResult.Failed(
-                "发送验证码异常：${e.message ?: e.javaClass.simpleName}（可点「去联通取码」打开联通 App 取码）"
-            )
-        }
-    }
-
-    suspend fun loginUnicomSms(
-        phone: String,
-        smsCode: String,
-        verificationId: String? = null,
-        resultToken: String? = null
-    ): DirectLoginResult = withContext(Dispatchers.IO) {
-        val cleanPhone = phone.trim()
-        val cleanSmsCode = smsCode.trim()
-        if (cleanPhone.length != 11 || !cleanPhone.all { it.isDigit() }) {
-            return@withContext DirectLoginResult.Failed("请输入有效的 11 位手机号码")
-        }
-        if (cleanSmsCode.isBlank()) {
-            return@withContext DirectLoginResult.Failed("请输入短信验证码")
-        }
-        executeUnicomLogin(
-            action = "login_sms",
-            cleanPhone = cleanPhone,
-            secret = cleanSmsCode,
-            isPasswordLogin = false,
-            verificationId = verificationId,
-            resultToken = resultToken
-        )
-    }
-
-    suspend fun loginUnicomPassword(
-        phone: String,
-        appPassword: String,
-        verificationId: String? = null,
-        resultToken: String? = null
-    ): DirectLoginResult = withContext(Dispatchers.IO) {
-        val cleanPhone = phone.trim()
-        if (cleanPhone.length != 11 || !cleanPhone.all { it.isDigit() }) {
-            return@withContext DirectLoginResult.Failed("请输入有效的 11 位手机号码")
-        }
-        if (appPassword.isBlank()) {
-            return@withContext DirectLoginResult.Failed("请输入联通 App 登录密码")
-        }
-        executeUnicomLogin(
-            action = "login_pwd",
-            cleanPhone = cleanPhone,
-            secret = appPassword,
-            isPasswordLogin = true,
-            verificationId = verificationId,
-            resultToken = resultToken
-        )
-    }
-
-    private fun executeUnicomLogin(
-        action: String,
-        cleanPhone: String,
-        secret: String,
-        isPasswordLogin: Boolean,
-        verificationId: String?,
-        resultToken: String?
-    ): DirectLoginResult {
-        return try {
-            pruneExpiredChallenges()
-            val pending = if (!verificationId.isNullOrBlank()) pendingChallenges.remove(verificationId) else null
-            val deviceId: String
-            val ua: String
-            val fields: LinkedHashMap<String, String>
-            val cookieHeader: String
-            val primaryUrl: String
-            val fallbackUrl: String?
-            val version = UNICOM_ANDROID_VERSION
-
-            if (pending != null && !resultToken.isNullOrBlank()) {
-                deviceId = pending.deviceId
-                ua = pending.ua
-                fields = LinkedHashMap(pending.fields).apply { put("resultToken", resultToken) }
-                cookieHeader = pending.cookie
-                primaryUrl = pending.targetUrl
-                fallbackUrl = pending.fallbackUrl
-            } else {
-                deviceId = unicomDeviceId(cleanPhone)
-                ua = unicomAndroidUa(version)
-                // Unicom v13.3 (keyVersion="2"): RSA PKCS#1 v1.5 encrypt (value + 6-char random salt)
-                val encryptedPhone = rsaEncrypt(cleanPhone + randomDigits(6), UNICOM_PUBLIC_KEY_B64)
-                val encryptedSecret = rsaEncrypt(secret + randomDigits(6), UNICOM_PUBLIC_KEY_B64)
-                val timestamp = SimpleDateFormat("yyyyMMddHHmmss", Locale.ROOT).format(Date())
-
-                fields = buildUnicomV13Fields(deviceId).apply {
-                    put("mobile", encryptedPhone)
-                    put("password", encryptedSecret)
-                    put("isRemberPwd", "true")
-                    put("timestamp", timestamp)
-                    if (isPasswordLogin) {
-                        put("simCount", "1")
-                    } else {
-                        put("loginStyle", "0")
-                        put("voice_code", "")
-                        put("voiceoff_flag", "1")
-                        put("yw_code", "")
-                    }
-                }
-                cookieHeader = "devicedId=$deviceId"
-                val path = if (isPasswordLogin) UNICOM_LOGIN_PWD_PATH else UNICOM_LOGIN_SMS_PATH
-                primaryUrl = "$UNICOM_M_BASE$path"
-                fallbackUrl = "$UNICOM_XHM_BASE$path"
-            }
-
-            val resp = postUnicomFormWithFallback(primaryUrl, fallbackUrl, fields, cookieHeader, ua)
-            if (resp.httpCode !in 200..299) {
-                return DirectLoginResult.Failed("联通登录请求失败：HTTP ${resp.httpCode}")
-            }
-
-            val json = resp.json
-                ?: return DirectLoginResult.Failed("联通登录返回非 JSON 数据")
-
-            val code = json.optString("code", "")
-            if (code == "ECS99998" || code == "ECS99999") {
-                val type = json.optString("type", "")
-                val verifyUrl = json.optString("url", "")
-                val errMsg = json.optString("dsc")
-                    .ifBlank { json.optString("desc") }
-                    .ifBlank { json.optString("rsp_desc") }
-                    .ifBlank { "联通要求完成身份安全验证" }
-                if (type == "4") {
-                    return DirectLoginResult.Failed(
-                        "联通要求刷脸身份验证（ECS1500），请先在「中国联通 App」完成登录后切回本工具登录或网页登录"
-                    )
-                }
-                if (isValidRiskUrl(verifyUrl)) {
-                    val challengeId = UUID.randomUUID().toString()
-                    pendingChallenges[challengeId] = PendingUnicomChallenge(
-                        action = action,
-                        phone = cleanPhone,
-                        targetUrl = resp.usedUrl,
-                        fallbackUrl = null,
-                        deviceId = deviceId,
-                        ua = ua,
-                        fields = fields,
-                        cookie = resp.mergedCookie,
-                        createdAt = System.currentTimeMillis()
-                    )
-                    return DirectLoginResult.NeedRiskVerify(
-                        challenge = UnicomRiskChallenge(
-                            verificationId = challengeId,
-                            url = verifyUrl,
-                            contextJson = resp.body,
-                            action = action
-                        ),
-                        message = errMsg
-                    )
-                }
-                return DirectLoginResult.Failed(errMsg)
-            }
-
-            if (code != "0" && code != "0000") {
-                val msg = json.optString("dsc")
-                    .ifBlank { json.optString("desc") }
-                    .ifBlank { json.optString("rsp_desc") }
-                    .ifBlank { "登录失败，请检查手机号或验证码" }
-                return DirectLoginResult.Failed(msg)
-            }
-
-            var mergedCookie = resp.mergedCookie
-            val jsonEcsToken = json.optString("ecs_token", "").trim()
-            val jsonEcsAcc = json.optString("ecs_acc", "").trim()
-            val jsonOnlinToken = json.optString("token_online", "").trim()
-                .ifBlank { json.optString("onlin_token", "").trim() }
-
-            val extraCookies = mutableListOf<String>()
-            if (jsonEcsToken.isNotBlank() &&
-                HttpClientProvider.extractCookieValue(mergedCookie, "ecs_token").isNullOrBlank()
-            ) {
-                extraCookies += "ecs_token=$jsonEcsToken"
-            }
-            if (jsonEcsAcc.isNotBlank() &&
-                HttpClientProvider.extractCookieValue(mergedCookie, "ecs_acc").isNullOrBlank()
-            ) {
-                extraCookies += "ecs_acc=$jsonEcsAcc"
-            }
-            if (extraCookies.isNotEmpty()) {
-                mergedCookie = HttpClientProvider.mergeCookies(mergedCookie, extraCookies)
-            }
-
-            var tokenOnline = jsonOnlinToken
-                .ifBlank { HttpClientProvider.extractCookieValue(mergedCookie, "onlin_token").orEmpty().trim() }
-            val finalAppId = json.optString("appId", "").trim().ifBlank { UNICOM_DEFAULT_APP_ID }
-            val desmobile = json.optString("desmobile", "").trim()
-
-            var hasEcsToken = !HttpClientProvider.extractCookieValue(mergedCookie, "ecs_token").isNullOrBlank()
-            if (!hasEcsToken && tokenOnline.isNotBlank()) {
-                runCatching {
-                    val onlineBody = FormBody.Builder()
-                        .add("reqtime", System.currentTimeMillis().toString())
-                        .add("flushkey", "1")
-                        .add("step", "welcom")
-                        .add("token_online", tokenOnline)
-                        .add("provinceChanel", "general")
-                        .add("appId", finalAppId)
-                        .add("deviceCode", deviceId)
-                        .add("netWay", "5G")
-                        .add("version", version)
-                        .add("deviceId", deviceId)
-                        .add("deviceModel", Build.MODEL)
-                        .add("deviceBrand", Build.MANUFACTURER)
-                        .build()
-                    val onlineReq = Request.Builder()
-                        .url(UNICOM_ONLINE_URL)
-                        .post(onlineBody)
-                        .header("User-Agent", ua)
-                        .header("Cookie", "devicedId=$deviceId")
-                        .header("Accept", "*/*")
-                        .build()
-                    HttpClientProvider.client.newCall(onlineReq).execute().use { onResp ->
-                        val onText = onResp.body?.string().orEmpty()
-                        mergedCookie = HttpClientProvider.mergeCookies(mergedCookie, onResp.headers("Set-Cookie"))
-                        val onJson = runCatching { JSONObject(onText) }.getOrNull()
-                        val rotatedToken = onJson?.optString("token_online", "").orEmpty().trim()
-                        if (rotatedToken.isNotBlank()) {
-                            tokenOnline = rotatedToken
-                        }
-                        val onAcc = onJson?.optString("ecs_acc", "").orEmpty().trim()
-                        val onTok = onJson?.optString("ecs_token", "").orEmpty().trim()
-                        val onExtra = mutableListOf<String>()
-                        if (onTok.isNotBlank() && HttpClientProvider.extractCookieValue(mergedCookie, "ecs_token").isNullOrBlank()) {
-                            onExtra += "ecs_token=$onTok"
-                        }
-                        if (onAcc.isNotBlank() && HttpClientProvider.extractCookieValue(mergedCookie, "ecs_acc").isNullOrBlank()) {
-                            onExtra += "ecs_acc=$onAcc"
-                        }
-                        if (onExtra.isNotEmpty()) {
-                            mergedCookie = HttpClientProvider.mergeCookies(mergedCookie, onExtra)
-                        }
-                    }
-                }
-                hasEcsToken = !HttpClientProvider.extractCookieValue(mergedCookie, "ecs_token").isNullOrBlank()
-            }
-
-            val extraJson = JSONObject()
-                .put("token_online", tokenOnline)
-                .put("appId", finalAppId)
-                .put("deviceId", deviceId)
-                .put("deviceCode", deviceId)
-                .put("deviceModel", Build.MODEL)
-                .put("deviceBrand", Build.MANUFACTURER)
-                .put("netWay", "5G")
-                .put("provinceChanel", "general")
-                .put("version", version)
-                .apply {
-                    if (desmobile.isNotBlank()) put("desmobile", desmobile)
-                }
-                .toString()
-
-            if (!hasEcsToken && tokenOnline.isBlank()) {
-                return DirectLoginResult.Failed("登录成功但未获取到 ecs_token 或 token_online")
-            }
-
-            DirectLoginResult.Success(
-                cookie = mergedCookie,
-                token = tokenOnline,
-                appId = finalAppId,
-                extraJson = extraJson,
-                phone = cleanPhone,
-                message = "联通登录成功，已写入长效 ecs_token" +
-                    if (tokenOnline.isNotBlank()) " 与 token_online 自动续期凭证" else ""
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            DirectLoginResult.Failed("联通登录异常：${e.message ?: e.javaClass.simpleName}")
-        }
-    }
-
-    // =========================================================================
-    // 中国电信 App v2 短信验证码 + 原生滑块 + 密码直连
-    // =========================================================================
-
-    private fun telecomV2Uid(phone: String): String =
-        md5Hex("CT_IOS_11_${phone.trim()}")
-
-    private data class TelecomV2Response(
-        val httpCode: Int,
-        val responseData: JSONObject,
-        val data: JSONObject,
-        val rawBody: String
-    )
-
-    private fun postTelecomV2Login(
-        code: String,
-        fieldData: JSONObject,
-        hdrExtra: Map<String, String> = emptyMap()
-    ): TelecomV2Response {
-        val ts = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(Date())
-        val headerInfos = JSONObject().apply {
-            put("broadAccount", "")
-            put("broadToken", "")
-            put("fixedLineAccount", "")
-            put("fixedLineToken", "")
-            put("provinceCode", "")
-            put("code", code)
-            put("source", TELECOM_V2_SOURCE)
-            put("sourcePassword", TELECOM_V2_SOURCE_PASSWORD)
-            put("userLoginName", hdrExtra["userLoginName"] ?: "")
-            put("clientType", TELECOM_V2_CLIENT_TYPE)
-            put("token", "")
-            put("timestamp", hdrExtra["timestamp"] ?: ts)
-            put("shopId", TELECOM_V2_SHOP_ID)
-        }
-        val payload = JSONObject().apply {
-            put("headerInfos", headerInfos)
-            put("content", JSONObject().apply {
-                put("attach", "iPhone")
-                put("fieldData", fieldData)
-            })
-        }.toString()
-
-        var lastError: Exception? = null
-        for (host in TELECOM_V2_LOGIN_HOSTS) {
-            try {
-                val req = Request.Builder()
-                    .url("$host/login/client/$code")
-                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-                    .header("Accept", "application/json")
-                    .header("Content-Type", "application/json; charset=UTF-8")
-                    .header("user-agent", TELECOM_UA)
-                    .build()
-                telecomHttpClient.newCall(req).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    val json = runCatching { JSONObject(body) }.getOrNull()
-                        ?: throw IllegalStateException("电信接口返回非 JSON 数据: ${body.take(120)}")
-                    val rd = json.optJSONObject("responseData") ?: JSONObject()
-                    val dataObj = rd.optJSONObject("data") ?: JSONObject()
-                    return TelecomV2Response(resp.code, rd, dataObj, body)
-                }
-            } catch (e: Exception) {
-                lastError = e
-            }
-        }
-        throw IllegalStateException("电信服务器不可达: ${lastError?.message ?: "网络异常"}")
-    }
-
-    suspend fun requestTelecomAppSms(phone: String): SmsSendResult = withContext(Dispatchers.IO) {
-        val cleanPhone = phone.trim()
-        if (cleanPhone.length != 11 || !cleanPhone.all { it.isDigit() }) {
-            return@withContext SmsSendResult.Failed("请输入有效的 11 位手机号码")
-        }
-        try {
-            pruneExpiredChallenges()
-            val existing = telecomSmsSessions[cleanPhone]
-            val uid = existing?.uid ?: telecomV2Uid(cleanPhone)
-            var preKey = existing?.preKey.orEmpty()
-            var isct = existing?.isct ?: "1"
-
-            val preField = JSONObject().apply {
-                put("deviceUid", uid)
-                put("imsi", "")
-                put("key", preKey)
-                put("payType", "")
-                put("phoneNum", transNumber(cleanPhone, encode = true))
-                put("salesProdId", "")
-                put("scene", "55")
-                put("signSignatureString", "")
-                put("validationCode", "")
-            }
-            val step1 = postTelecomV2Login("getLoginRandomCode", preField)
-            val newKey = step1.data.optString("key", "")
-            if (newKey.isNotBlank()) preKey = newKey
-            if (step1.data.has("isChinatelecom") && !step1.data.isNull("isChinatelecom")) {
-                isct = step1.data.opt("isChinatelecom")?.toString().orEmpty().ifBlank { isct }
-            }
-            telecomSmsSessions[cleanPhone] = TelecomSmsSession(uid = uid, preKey = preKey, isct = isct)
-
-            val rc = step1.responseData.optString("resultCode", "")
-            val rdesc = step1.responseData.optString("resultDesc", "")
-            if (rc == "0" || rc == "0000" || rdesc.contains("成功") || rdesc.contains("已发送")) {
-                return@withContext SmsSendResult.Sent("电信验证码已发送至 $cleanPhone，请注意查收")
-            }
-
-            fetchTelecomSliderChallenge(cleanPhone, uid, preKey, isct)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            SmsSendResult.Failed("电信获取验证码异常：${e.message ?: e.javaClass.simpleName}")
-        }
-    }
-
-    private fun fetchTelecomSliderChallenge(
-        cleanPhone: String,
-        uid: String,
-        preKey: String,
-        isct: String
-    ): SmsSendResult {
-        val field = JSONObject().apply {
-            put("account", transNumber(cleanPhone, encode = true))
-            put("clientType", "1")
-            put("deviceUid", transNumber(uid, encode = true))
-            put("scene", "1")
-        }
-        val resp = postTelecomV2Login("getSliderVerificationPicture", field)
-        val bg = resp.data.optString("backgroundImg", "").ifBlank { resp.data.optString("bigImg", "") }
-        val slider = resp.data.optString("sliderImg", "").ifBlank { resp.data.optString("smallImg", "") }
-        val sliderKey = resp.data.optString("key", "")
-        val extraAes = resp.data.optString("extra", "")
-        if (bg.isBlank() || slider.isBlank() || sliderKey.isBlank() || extraAes.isBlank()) {
-            val desc = resp.responseData.optString("resultDesc", "").ifBlank { "获取电信安全滑块失败" }
-            return SmsSendResult.Failed(desc)
-        }
-
-        val (bgW, bgH) = decodeImageDimensions(bg, defaultW = 320, defaultH = 160)
-        val (slW, slH) = decodeImageDimensions(slider, defaultW = bgW, defaultH = bgH)
-
-        val verificationId = UUID.randomUUID().toString()
-        pendingSliders[verificationId] = PendingNativeSlider(
-            verificationId = verificationId,
-            carrier = Carrier.TELECOM,
-            phone = cleanPhone,
-            uid = uid,
-            preKey = preKey,
-            isct = isct,
-            sliderKey = sliderKey,
-            extraAesKeyB64 = extraAes,
-            bgWidth = bgW,
-            bgHeight = bgH,
-            templateWidth = slW,
-            templateHeight = slH
-        )
-        return SmsSendResult.NeedNativeSlider(
-            challenge = NativeSliderChallenge(
-                verificationId = verificationId,
-                carrier = Carrier.TELECOM,
-                phone = cleanPhone,
-                backgroundBase64 = bg,
-                sliderBase64 = slider,
-                bgWidth = bgW,
-                bgHeight = bgH,
-                sliderWidth = slW,
-                sliderHeight = slH,
-                tip = "拖动下方滑块对齐中国电信安全拼图缺口"
-            ),
-            message = "请完成中国电信安全滑块验证以发送短信验证码"
-        )
-    }
-
-    suspend fun loginTelecomAppSms(
-        phone: String,
-        smsCode: String
-    ): DirectLoginResult = withContext(Dispatchers.IO) {
-        val cleanPhone = phone.trim()
-        val cleanCode = smsCode.trim()
-        if (cleanPhone.length != 11 || !cleanPhone.all { it.isDigit() }) {
-            return@withContext DirectLoginResult.Failed("请输入有效的 11 位手机号码")
-        }
-        if (cleanCode.isBlank()) {
-            return@withContext DirectLoginResult.Failed("请输入短信验证码")
-        }
-        try {
-            val session = telecomSmsSessions[cleanPhone]
-            val uid = session?.uid ?: telecomV2Uid(cleanPhone)
-            val isct = session?.isct ?: "1"
-            val ts = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(Date())
-            val padCode = cleanCode.take(6).padEnd(6, '$')
-            val modelPrefix = "iPhone 11".take(10).padEnd(10, ' ')
-            val plain = modelPrefix + "16.1." + uid.take(12) + cleanPhone.take(11) +
-                ts.take(14) + padCode + "0$$$" + "0."
-            val cipher = rsaEncrypt(plain, TELECOM_PUBLIC_KEY_B64)
-            val authEncoded = Base64.getEncoder().encodeToString(
-                transNumber(cleanCode, encode = true).toByteArray(StandardCharsets.UTF_8)
-            )
-            val fieldData = JSONObject().apply {
-                put("accountType", "")
-                put("authentication", authEncoded)
-                put("clientType", "1")
-                put("deviceUid", uid)
-                put("isChinatelecom", isct)
-                put("loginAuthCipherAsymmertric", cipher)
-                put("loginType", "2")
-                put("phoneNum", transNumber(cleanPhone, encode = true))
-                put("signSignatureString", "")
-                put("systemVersion", "16.1.1")
-            }
-            val resp = postTelecomV2Login(
-                code = "userLoginNormal",
-                fieldData = fieldData,
-                hdrExtra = mapOf(
-                    "userLoginName" to transNumber(cleanPhone, encode = true),
-                    "timestamp" to ts
-                )
-            )
-            val loginSuccess = resp.data.optJSONObject("loginSuccessResult")
-            val token = loginSuccess?.optString("token", "").orEmpty().trim()
-            if (token.isBlank()) {
-                val failObj = resp.data.optJSONObject("loginFailResult")
-                val reason = failObj?.optString("reason", "").orEmpty()
-                    .ifBlank { resp.responseData.optString("resultDesc", "") }
-                    .ifBlank { "电信短信登录失败，请检查验证码是否准确" }
-                return@withContext DirectLoginResult.Failed(reason)
-            }
-
-            val provinceCode = loginSuccess?.optString("provinceCode", "").orEmpty()
-            val cityCode = loginSuccess?.optString("cityCode", "").orEmpty()
-            val provinceName = loginSuccess?.optString("provinceName", "").orEmpty()
-            val cityName = loginSuccess?.optString("cityName", "").orEmpty()
-            val userId = loginSuccess?.optString("userId", "").orEmpty()
-
-            val extraJson = JSONObject()
-                .put("token", token)
-                .put("v2", true)
-                .put("provinceCode", provinceCode)
-                .put("cityCode", cityCode)
-                .put("provinceName", provinceName)
-                .put("cityName", cityName)
-                .put("userId", userId)
-                .toString()
-
-            DirectLoginResult.Success(
-                token = token,
-                extraJson = extraJson,
-                phone = cleanPhone,
-                message = "电信 App v2 登录成功，已自动写入长效 Token"
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            DirectLoginResult.Failed("电信短信登录异常：${e.message ?: e.javaClass.simpleName}")
-        }
-    }
-
     // =========================================================================
     // 中国移动 纯 HTTP 短信验证码 (+ 原生滑块) & 服务密码直连
     // =========================================================================
@@ -961,8 +222,8 @@ object CarrierAuthService {
     )
 
     private fun mobileDeviceId(phone: String): String {
-        val visitor = md5Hex("cmcc-v1|$phone")
-        val instance = md5Hex("cmcc-v1-inst|$phone")
+        val visitor = CarrierCrypto.md5Hex("cmcc-v1|$phone")
+        val instance = CarrierCrypto.md5Hex("cmcc-v1-inst|$phone")
         return "${visitor}_${instance}"
     }
 
@@ -1011,7 +272,6 @@ object CarrierAuthService {
                 cookies = HttpClientProvider.mergeCookies(cookies, resp.headers("Set-Cookie"))
             }
         }
-        // Match $(document).ready in new_touch.js: load captchazh.htm?type=05 to receive CaptchaCode & rdmdmd5
         runCatching {
             val captchaImgReq = Request.Builder()
                 .url("$MOBILE_LOGIN_HOST/captchazh.htm?type=05&timestamp=${System.currentTimeMillis()}")
@@ -1024,10 +284,6 @@ object CarrierAuthService {
                 cookies = HttpClientProvider.mergeCookies(cookies, resp.headers("Set-Cookie"))
             }
         }
-        android.util.Log.d(
-            "CarrierAuth",
-            "fetchInitialMobileTouchCookies sendflagPresent=${!HttpClientProvider.extractCookieValue(cookies, "sendflag").isNullOrBlank()}"
-        )
         return cookies
     }
 
@@ -1035,8 +291,7 @@ object CarrierAuthService {
         var cookies = if (initialCookies.isNotBlank()) initialCookies else fetchInitialMobileTouchCookies()
 
         var xaToken = ""
-        val encPhone = rsaEncrypt(phone, MOBILE_LOGIN_PUBKEY)
-        // Best-effort chkNumberAction.action (official flow calls this before loadToken.action)
+        val encPhone = CarrierCrypto.rsaEncryptX509B64(phone, MOBILE_LOGIN_PUBKEY)
         runCatching {
             val chkForm = FormBody.Builder()
                 .add("userName", encPhone)
@@ -1180,11 +435,14 @@ object CarrierAuthService {
     }
 
     suspend fun refreshNativeSlider(verificationId: String): SmsSendResult = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        pruneExpiredChallengesInternal(now)
         val pending = pendingSliders.remove(verificationId)
+            ?.takeIf { now - it.createdAt <= CHALLENGE_TTL_MS }
             ?: return@withContext SmsSendResult.Failed("安全验证已过期，请重新点击获取验证码")
         try {
             when (pending.carrier) {
-                Carrier.TELECOM -> fetchTelecomSliderChallenge(
+                Carrier.TELECOM -> TelecomAuthClient.fetchTelecomSliderChallenge(
                     cleanPhone = pending.phone,
                     uid = pending.uid,
                     preKey = pending.preKey,
@@ -1211,12 +469,14 @@ object CarrierAuthService {
         stopTimeMs: Long,
         track: List<NativeSliderTrackPoint>
     ): SmsSendResult = withContext(Dispatchers.IO) {
-        pruneExpiredChallenges()
+        val now = System.currentTimeMillis()
+        pruneExpiredChallengesInternal(now)
         val pending = pendingSliders.remove(verificationId)
+            ?.takeIf { now - it.createdAt <= CHALLENGE_TTL_MS }
             ?: return@withContext SmsSendResult.Failed("滑块验证会话已过期，请重新获取验证码")
         try {
             when (pending.carrier) {
-                Carrier.TELECOM -> submitTelecomSlider(pending, dragFraction, startTimeMs, stopTimeMs, track)
+                Carrier.TELECOM -> TelecomAuthClient.submitTelecomSlider(pending, dragFraction, startTimeMs, stopTimeMs, track)
                 Carrier.MOBILE -> submitMobileSlider(pending, dragFraction, startTimeMs, stopTimeMs, track)
                 else -> SmsSendResult.Failed("不支持的滑块运营商")
             }
@@ -1224,83 +484,6 @@ object CarrierAuthService {
             throw e
         } catch (e: Exception) {
             SmsSendResult.Failed("滑块提交异常：${e.message ?: e.javaClass.simpleName}")
-        }
-    }
-
-    private fun submitTelecomSlider(
-        pending: PendingNativeSlider,
-        dragFraction: Float,
-        startTimeMs: Long,
-        stopTimeMs: Long,
-        track: List<NativeSliderTrackPoint>
-    ): SmsSendResult {
-        val clamped = dragFraction.coerceIn(0f, 1f)
-        val keyBytes = Base64.getMimeDecoder().decode(pending.extraAesKeyB64)
-        val totalSpanX = track.lastOrNull()?.x?.takeIf { it > 0 } ?: 1
-        val trackText = if (track.isNotEmpty()) {
-            track.joinToString("%") { pt ->
-                val ratio = ((pt.x.toFloat() / totalSpanX) * clamped).coerceIn(0f, 1f)
-                String.format(Locale.US, "%.3f#0.000#%d", ratio, startTimeMs + pt.t.coerceAtLeast(0))
-            }
-        } else {
-            val steps = 12
-            val dt = ((stopTimeMs - startTimeMs).coerceAtLeast(240L)) / steps
-            (1..steps).joinToString("%") { idx ->
-                val r = clamped * idx / steps
-                String.format(Locale.US, "%.3f#0.000#%d", r, startTimeMs + idx * dt)
-            }
-        }
-        val verifyField = JSONObject().apply {
-            put("account", transNumber(pending.phone, encode = true))
-            put("clientType", "1")
-            put("deviceUid", transNumber(pending.uid, encode = true))
-            put("distance", aesEcbEncryptB64(String.format(Locale.US, "%.4f", clamped), keyBytes))
-            put("endTime", aesEcbEncryptB64(stopTimeMs.toString(), keyBytes))
-            put("startTime", aesEcbEncryptB64(startTimeMs.toString(), keyBytes))
-            put("key", pending.sliderKey)
-            put("scene", "1")
-            put("shopId", TELECOM_SHOP_ID)
-            put("slidingTrack", aesEcbEncryptB64(trackText, keyBytes))
-        }
-        val verifyResp = postTelecomV2Login("verificationSliderPicture", verifyField)
-        val sign = verifyResp.data.optString("signSignatureString", "")
-        if (sign.isBlank()) {
-            return fetchTelecomSliderChallenge(pending.phone, pending.uid, pending.preKey, pending.isct).let {
-                if (it is SmsSendResult.NeedNativeSlider) {
-                    it.copy(message = "拼图未完全对齐，已刷新新滑块，请再试一次")
-                } else {
-                    it
-                }
-            }
-        }
-
-        val smsField = JSONObject().apply {
-            put("deviceUid", pending.uid)
-            put("imsi", "")
-            put("key", pending.preKey)
-            put("payType", "")
-            put("phoneNum", transNumber(pending.phone, encode = true))
-            put("salesProdId", "")
-            put("scene", "55")
-            put("signSignatureString", sign)
-            put("validationCode", "")
-        }
-        val smsResp = postTelecomV2Login("getLoginRandomCode", smsField)
-        val updatedKey = smsResp.data.optString("key", "").ifBlank { pending.preKey }
-        val updatedIsct = smsResp.data.opt("isChinatelecom")?.toString()?.ifBlank { pending.isct }
-            ?: pending.isct
-        telecomSmsSessions[pending.phone] = TelecomSmsSession(
-            uid = pending.uid,
-            preKey = updatedKey,
-            isct = updatedIsct
-        )
-
-        val rc = smsResp.responseData.optString("resultCode", "")
-        val desc = smsResp.responseData.optString("resultDesc", "")
-        return if (rc == "0" || rc == "0000" || desc.contains("成功") || desc.contains("60s") || desc.contains("重复获取")) {
-            SmsSendResult.Sent("电信验证通过，短信验证码已发送至 ${pending.phone}")
-        } else {
-            SmsSendResult.Failed(desc.ifBlank { "电信下发验证码失败（$rc）" })
         }
     }
 
@@ -1388,18 +571,14 @@ object CarrierAuthService {
             }
         }
 
-        // Strict new_touch.js order on the SAME session cookies:
-        // 0) Ensure sendflag cookie from /loadSendflag.htm is present before /sendRandomCodeV2
         if (HttpClientProvider.extractCookieValue(cookies, "sendflag").isNullOrBlank()) {
             cookies = fetchSendflagCookie("loadSendflag.htm", cookies)
         }
-        // 1) chkNumberAction.action + loadToken.action (userName=et(phone)) -> Xa-before
         val (xaToken, sessionCookies) = loadMobileXaTokenAndCookies(pending.phone, initialCookies = cookies)
         cookies = sessionCookies
 
-        // 2) /sendRandomCodeV2 with Xa-before + et(phone) + et(validId) + type="01"
-        val encPhone = rsaEncrypt(pending.phone, MOBILE_LOGIN_PUBKEY)
-        val encValidId = rsaEncrypt(validId, MOBILE_LOGIN_PUBKEY)
+        val encPhone = CarrierCrypto.rsaEncryptX509B64(pending.phone, MOBILE_LOGIN_PUBKEY)
+        val encValidId = CarrierCrypto.rsaEncryptX509B64(validId, MOBILE_LOGIN_PUBKEY)
         val v2Form = FormBody.Builder()
             .add("userName", encPhone)
             .add("inputCode", encValidId)
@@ -1434,7 +613,6 @@ object CarrierAuthService {
             mobileWebSmsSessions[pending.phone] = MobileWebSmsSession(cookies = cookies)
         }
 
-        // Fallback ONLY when /sendRandomCodeV2 failed at HTTP/transport level or returned blank
         var actionBody = ""
         if (v2Result.first !in 200..299 || v2Result.second.isBlank()) {
             val actionForm = FormBody.Builder()
@@ -1508,13 +686,11 @@ object CarrierAuthService {
         timestamp: String,
         isNew: String? = null
     ): LinkedHashMap<String, String> {
-        // Exact new_touch.js LoginSubmit() payload: pwdType=02 only sends account + password (RSA-encrypted),
-        // without smsPwd/inputCode/email_sms; smsPwd is only used for pwdType=01 service-password 2FA.
         return LinkedHashMap<String, String>().apply {
             put("accountType", "01")
             put("pwdType", if (isPasswordLogin) "01" else "02")
-            put("account", rsaEncrypt(cleanPhone, MOBILE_LOGIN_PUBKEY))
-            put("password", rsaEncrypt(cleanSecret, MOBILE_LOGIN_PUBKEY))
+            put("account", CarrierCrypto.rsaEncryptX509B64(cleanPhone, MOBILE_LOGIN_PUBKEY))
+            put("password", CarrierCrypto.rsaEncryptX509B64(cleanSecret, MOBILE_LOGIN_PUBKEY))
             if (isPasswordLogin) {
                 put("smsPwd", "")
             }
@@ -1707,12 +883,11 @@ object CarrierAuthService {
                 if (base.isBlank()) {
                     return@withContext DirectLoginResult.Failed("移动登录返回缺少跳转凭证")
                 }
-                val encodedBack = java.net.URLEncoder.encode(MOBILE_BACK_URL, "UTF-8")
+                val encodedBack = URLEncoder.encode(MOBILE_BACK_URL, "UTF-8")
                 val sep = if (base.contains("?")) "&" else "?"
                 "$base${sep}backUrl=$encodedBack&artifact=${resultJson.optString("artifact", "")}&type=${resultJson.optString("type", "")}"
             }
 
-            // Follow SSO ticket exchanges step-by-step so all intermediate Set-Cookies on shop/login are preserved
             var nextUrl: String? = assertUrl
             var hops = 0
             while (!nextUrl.isNullOrBlank() && hops < 8) {
@@ -1735,7 +910,6 @@ object CarrierAuthService {
                 }
             }
 
-            // Warm shop.10086.cn loginfo using Desktop Chrome UA so jsessionid-cmcc lands cleanly
             runCatching {
                 val loginfoReq = Request.Builder()
                     .url("https://shop.10086.cn/i/v1/auth/loginfo?_=${System.currentTimeMillis()}")
@@ -1749,7 +923,6 @@ object CarrierAuthService {
                 }
             }
 
-            // Best-effort second SSO leg: chain into wx.10086.cn (channelID=12034) to also mint 72h self-heal `uuid` cookie
             runCatching {
                 var wxNext: String? =
                     "https://login.10086.cn/SSOCheck.action?channelID=12034&backUrl=https%3A%2F%2Fwx.10086.cn%2Fwebsite%2Fspa%2Fmain%2FnewHome"
@@ -1860,7 +1033,7 @@ object CarrierAuthService {
                     sx = rawSx,
                     cookies = cookies
                 )
-                val maskedPhone = com.iosflow.monitor.data.FlowCalculator.maskPhoneForDisplay(cleanPhone)
+                val maskedPhone = FlowCalculator.maskPhoneForDisplay(cleanPhone)
                 return@withContext SmsSendResult.Sent("微厅App网关验证码已发送至 $maskedPhone（5 分钟内有效）")
             }
             val detail = retDesc.ifBlank { retCode.ifBlank { "HTTP $httpCode" } }
@@ -1922,7 +1095,7 @@ object CarrierAuthService {
                 xk = session.xk,
                 cookie = session.cookies
             )
-            var mergedCookies = if (setCookies.isNotEmpty()) {
+            val mergedCookies = if (setCookies.isNotEmpty()) {
                 HttpClientProvider.mergeCookies(session.cookies, setCookies)
             } else {
                 session.cookies
@@ -1973,160 +1146,4 @@ object CarrierAuthService {
             DirectLoginResult.Failed("微厅App网关登录异常：${e.message ?: e.javaClass.simpleName}")
         }
     }
-
-    private fun decodeImageDimensions(rawBase64OrDataUri: String, defaultW: Int, defaultH: Int): Pair<Int, Int> {
-        return runCatching {
-            val cleanB64 = rawBase64OrDataUri.substringAfter("base64,", rawBase64OrDataUri).trim()
-            val bytes = Base64.getMimeDecoder().decode(cleanB64)
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-            if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else defaultW to defaultH
-        }.getOrDefault(defaultW to defaultH)
-    }
-
-    private fun aesEcbEncryptB64(plainText: String, keyBytes: ByteArray): String {
-        val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"))
-        val encrypted = cipher.doFinal(plainText.toByteArray(StandardCharsets.UTF_8))
-        return Base64.getEncoder().encodeToString(encrypted)
-    }
-
-    private fun md5Hex(raw: String): String {
-        val digest = MessageDigest.getInstance("MD5").digest(raw.toByteArray(StandardCharsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
-    }
-
-    suspend fun loginTelecomPassword(
-        phone: String,
-        servicePassword: String
-    ): DirectLoginResult = withContext(Dispatchers.IO) {
-        val cleanPhone = phone.trim()
-        val cleanPassword = servicePassword.trim()
-        if (cleanPhone.length != 11 || !cleanPhone.all { it.isDigit() }) {
-            return@withContext DirectLoginResult.Failed("请输入有效的 11 位手机号码")
-        }
-        if (cleanPassword.isBlank()) {
-            return@withContext DirectLoginResult.Failed("请输入电信服务密码")
-        }
-
-        try {
-            val uuid = randomDigits(16)
-            val ts = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(Date())
-            val encStr = "iPhone 14 13.2.${uuid.take(12)}$cleanPhone$ts${cleanPassword}0\$\$\$0."
-            val encodedPhone = transNumber(cleanPhone, encode = true)
-            val encodedPwd = transNumber(cleanPassword, encode = true)
-            val cipherText = rsaEncrypt(encStr, TELECOM_PUBLIC_KEY_B64)
-
-            val payload = JSONObject().apply {
-                put("content", JSONObject().apply {
-                    put("fieldData", JSONObject().apply {
-                        put("accountType", "")
-                        put("authentication", encodedPwd)
-                        put("deviceUid", uuid)
-                        put("isChinatelecom", "")
-                        put("loginAuthCipherAsymmertric", cipherText)
-                        put("loginType", "4")
-                        put("phoneNum", encodedPhone)
-                        put("systemVersion", "13.2.3")
-                    })
-                    put("attach", "test")
-                })
-                put("headerInfos", JSONObject().apply {
-                    put("code", "userLoginNormal")
-                    put("clientType", TELECOM_CLIENT_TYPE)
-                    put("timestamp", ts)
-                    put("shopId", TELECOM_SHOP_ID)
-                    put("source", TELECOM_SOURCE)
-                    put("sourcePassword", TELECOM_SOURCE_PASSWORD)
-                    put("token", "")
-                    put("userLoginName", encodedPhone)
-                })
-            }.toString()
-
-            val request = Request.Builder()
-                .url(TELECOM_LOGIN_URL)
-                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-                .header("Accept", "application/json")
-                .header("Content-Type", "application/json; charset=UTF-8")
-                .header("user-agent", TELECOM_UA)
-                .build()
-
-            telecomHttpClient.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    return@withContext DirectLoginResult.Failed("电信登录请求失败：HTTP ${response.code}")
-                }
-
-                val json = runCatching { JSONObject(body) }.getOrNull()
-                    ?: return@withContext DirectLoginResult.Failed("电信登录返回非 JSON 数据")
-
-                val responseData = json.optJSONObject("responseData")
-                val resultCode = responseData?.optString("resultCode", "").orEmpty()
-                if (resultCode != "0000") {
-                    val headerReason = json.optJSONObject("headerInfos")?.optString("reason", "").orEmpty()
-                    val msg = responseData?.optString("resultDesc", "")
-                        ?.ifBlank { responseData.optString("resultMsg", "") }
-                        .orEmpty()
-                        .ifBlank { headerReason }
-                        .ifBlank { "电信登录失败，请检查手机号与服务密码" }
-                    return@withContext DirectLoginResult.Failed(msg)
-                }
-
-                val dataObj = responseData?.optJSONObject("data")
-                val loginSuccess = dataObj?.optJSONObject("loginSuccessResult")
-                    ?: responseData?.optJSONObject("loginSuccessResult")
-
-                val token = loginSuccess?.optString("token", "").orEmpty()
-                    .ifBlank { dataObj?.optString("token", "").orEmpty() }
-                    .trim()
-                if (token.isBlank()) {
-                    return@withContext DirectLoginResult.Failed("电信登录未返回有效 Token")
-                }
-
-                val provinceCode = loginSuccess?.optString("provinceCode", "").orEmpty()
-                    .ifBlank { dataObj?.optString("provinceCode", "").orEmpty() }
-                val cityCode = loginSuccess?.optString("cityCode", "").orEmpty()
-                    .ifBlank { dataObj?.optString("cityCode", "").orEmpty() }
-
-                val extraJson = JSONObject()
-                    .put("token", token)
-                    .put("provinceCode", provinceCode)
-                    .put("cityCode", cityCode)
-                    .put("password", cleanPassword)
-                    .toString()
-
-                DirectLoginResult.Success(
-                    token = token,
-                    extraJson = extraJson,
-                    phone = cleanPhone,
-                    message = "电信登录成功，已自动写入长效 Token"
-                )
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            DirectLoginResult.Failed("电信登录异常：${e.message ?: e.javaClass.simpleName}")
-        }
-    }
-
-    private fun rsaEncrypt(plainText: String, publicKeyBase64: String): String {
-        val keyBytes = Base64.getDecoder().decode(publicKeyBase64)
-        val keySpec = X509EncodedKeySpec(keyBytes)
-        val publicKey = KeyFactory.getInstance("RSA").generatePublic(keySpec)
-        val cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding")
-        cipher.init(Cipher.ENCRYPT_MODE, publicKey)
-        val encrypted = cipher.doFinal(plainText.toByteArray(StandardCharsets.UTF_8))
-        return Base64.getEncoder().encodeToString(encrypted)
-    }
-
-    private fun randomAlphanumeric(length: Int): String {
-        val sb = StringBuilder(length)
-        repeat(length) {
-            sb.append(ALPHANUMERIC_CHARS[secureRandom.nextInt(ALPHANUMERIC_CHARS.size)])
-        }
-        return sb.toString()
-    }
-
-    private fun randomDigits(len: Int = 6): String =
-        (1..len).map { ('0'..'9').elementAt(secureRandom.nextInt(10)) }.joinToString("")
 }

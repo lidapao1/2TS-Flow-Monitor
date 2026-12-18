@@ -1,13 +1,16 @@
 package com.iosflow.monitor
 
 import com.iosflow.monitor.data.BackupCodec
+import com.iosflow.monitor.model.AlertMode
 import com.iosflow.monitor.model.AuthMode
 import com.iosflow.monitor.model.Carrier
 import com.iosflow.monitor.model.CarrierAccount
 import com.iosflow.monitor.model.MonitorSettings
 import com.iosflow.monitor.model.ThemePreference
+import com.iosflow.monitor.network.CmccAppDirectAuth
 import com.iosflow.monitor.network.HttpClientProvider
 import com.iosflow.monitor.ui.theme.ThemePackCatalog
+import java.time.Instant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -218,5 +221,127 @@ class CookieAndBackupTest {
 
         val clampedHigh = BackupCodec.parseSettings("""{"appCardAlphaPermille":1500}""")
         assertEquals(1000, clampedHigh.appCardAlphaPermille)
+    }
+
+    @Test
+    fun isCookieExpiresInPast_andMergeCookies_handles2025Past2026AndFuture2027Accurately() {
+        val nowDec2026 = Instant.parse("2026-12-18T15:00:00Z").toEpochMilli()
+
+        assertTrue(HttpClientProvider.isCookieExpiresInPast("Expires=0", nowDec2026))
+        assertTrue(HttpClientProvider.isCookieExpiresInPast("Expires=Thu, 01-Jan-70 00:00:01 GMT", nowDec2026))
+        assertTrue(HttpClientProvider.isCookieExpiresInPast("Expires=Thu, 18-Dec-2025 12:00:00 GMT", nowDec2026))
+        assertTrue(HttpClientProvider.isCookieExpiresInPast("Expires=Fri, 18 Dec 2026 01:00:00 UTC", nowDec2026))
+
+        assertFalse(HttpClientProvider.isCookieExpiresInPast("Expires=Sat, 19-Dec-2026 15:00:00 GMT", nowDec2026))
+        assertFalse(HttpClientProvider.isCookieExpiresInPast("Expires=Sun, 18-Jan-2027 15:00:00 GMT", nowDec2026))
+        assertFalse(HttpClientProvider.isCookieExpiresInPast("Expires=Wed, 18-Jan-2034 00:00:00 GMT", nowDec2026))
+
+        val mergedCmcc = CmccAppDirectAuth.mergeAppCookie(
+            previous = "UID=KEEP_UID; JSESSIONID=OLD_JSID; stale_flag=1",
+            setCookieHeaders = listOf(
+                "stale_flag=1; Expires=Thu, 18-Dec-2025 00:00:00 GMT; Path=/",
+                "UID=KEEP_UID; Expires=Thu, 18-Dec-2025 00:00:00 GMT; Path=/",
+                "JSESSIONID=FRESH_JSID; Expires=Sun, 18-Jan-2027 00:00:00 GMT; Path=/"
+            ),
+            nowEpochMs = nowDec2026
+        )
+        assertEquals("KEEP_UID", HttpClientProvider.extractCookieValue(mergedCmcc, "UID"))
+        assertEquals("FRESH_JSID", HttpClientProvider.extractCookieValue(mergedCmcc, "JSESSIONID"))
+        assertNull(HttpClientProvider.extractCookieValue(mergedCmcc, "stale_flag"))
+    }
+
+    @Test
+    fun backupCodec_roundTripsEveryNonDefaultMonitorSettingsField() {
+        val customized = MonitorSettings(
+            refreshIntervalSec = 45,
+            touchThrough = true,
+            compactOverlay = true,
+            floatX = 128,
+            floatY = 412,
+            alertThresholdMb = 25.5,
+            alertMode = AlertMode.VIBRATE,
+            rootAutoDisableData = true,
+            hideFromRecents = true,
+            themePreference = ThemePreference.DARK,
+            disclaimerAccepted = true,
+            accentPreset = 4,
+            showOverlayNetSpeed = false,
+            showOverlayPollCount = false,
+            overlayEdgeSnap = false,
+            overlayAlphaPermille = 760,
+            autoStartOnBoot = true,
+            billingCycleDay = 18,
+            screenOffSlowPoll = false,
+            doubleTapMiniCapsule = false,
+            vpnDropAlertEnabled = true,
+            lowQuotaAlertMb = 512.0,
+            webhookUrl = "https://api.day.app/demo_key",
+            hideOverlayInApp = false,
+            customOverlayTextEnabled = true,
+            customCloseTemplate = "剩:[TS] 跳:[TD!]",
+            customOpenTemplate = "套餐:[name]\n总:[sum]",
+            customSuccinctTemplate = "[TD!]",
+            showExpandedActionButtons = false,
+            overlayTextColorHex = "#FFE5F0FF",
+            overlayTextSizeSp = 15,
+            overlayLineSpacingPermille = 1150,
+            overlayBgColorHex = "#D90B0E17",
+            overlayBorderEnabled = false,
+            overlayCornerRadiusDp = 20,
+            overlayPaddingCsv = "14,9,14,9",
+            customNotificationEnabled = true,
+            notificationTitleTemplate = "[carrier] [TS]",
+            notificationBodyTemplate = "跳:[TD] 免:[FU]",
+            notificationHighPriority = true,
+            notificationShowRefreshBtn = false,
+            notificationShowResetBtn = false,
+            notificationShowWindowBtn = true,
+            notificationShowStopBtn = false,
+            alertThresholdStepMb = 10.0,
+            alertPopupDialogEnabled = false,
+            alertOnceOnly = true,
+            alertSeparateNotifications = true,
+            customAlertTitleTemplate = "自定义告警",
+            customAlertSubtitleTemplate = "跳点已超阈值",
+            unlimitedCountAsFree = true,
+            provinceCountAsFree = true,
+            includePublicFreeInDelta = false,
+            energySavingHideWhenScreenOff = true,
+            networkStateAutoPause = false,
+            dailyAutoResetBaseline = true,
+            queryIpEnabled = true,
+            ipQueryLimitOncePerNet = false,
+            ipSourceIndex = 3,
+            appFontScalePermille = 1050,
+            exitConfirmEnabled = false,
+            alertNotificationEnabled = false,
+            queryBalanceEnabled = false,
+            balanceQueryLimitEnabled = false,
+            queryPointsEnabled = false,
+            pointsQueryLimitEnabled = false,
+            autoDailySignEnabled = true,
+            ignoreSslCertEnabled = true,
+            ignoreHostnameVerifierEnabled = true,
+            cacheFlowSummaryEnabled = false,
+            cachePackageRawEnabled = true,
+            cacheRequestLogEnabled = false,
+            cacheErrorLogEnabled = false,
+            customAppBgEnabled = true,
+            customAppBgAlphaPermille = 420,
+            customAppBgNightAlphaPermille = 310,
+            customAppBgBlurDp = 14,
+            appCardAlphaPermille = 680,
+            appDensityScalePermille = 980,
+            customServiceLinksJson = """[{"id":"1","title":"账单","url":"https://10086.cn","carrier":"MOBILE"}]""",
+            themePackId = "nailong",
+            activeBgSource = "asset:themes/theme_nailong.jpg",
+            randomGalleryBgOnLaunch = true,
+            overlayBgImageEnabled = true,
+            overlayBgImageAlphaPermille = 460,
+            mascotStickerEnabled = true,
+            customStickerUsed = true
+        )
+        val roundTripped = BackupCodec.parseSettings(BackupCodec.settingsToJson(customized).toString())
+        assertEquals(customized, roundTripped)
     }
 }

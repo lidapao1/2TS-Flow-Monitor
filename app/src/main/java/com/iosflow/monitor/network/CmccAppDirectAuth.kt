@@ -65,11 +65,11 @@ object CmccAppDirectAuth {
             "303649771"
     internal const val RSA_EXPONENT = 65537L
 
-    private const val APP_CLIENT_VERSION_NAME = "12.5.6"
+    internal const val APP_CLIENT_VERSION_NAME = "12.5.6"
     private const val APP_CLIENT_ANDROID_RELEASE = "16"
     private const val APP_CLIENT_APP_NAME = "中国移动"
     private const val APP_PACKAGE_NAME = "com.greenpoint.android.mc10086.activity"
-    private const val APP_AK = "F4AA34B89513F0D087CA0EF11A3277469DC74905"
+    internal const val APP_AK = "F4AA34B89513F0D087CA0EF11A3277469DC74905"
     private const val APP_SALT = "Leadeon/SecurityOrganization"
 
     internal const val INIT_PATH = "/biz-orange/DN/init/startInit"
@@ -207,45 +207,17 @@ object CmccAppDirectAuth {
         return md5Hex(raw).take(16)
     }
 
-    fun md5Hex(text: String): String {
-        val digest = MessageDigest.getInstance("MD5").digest(text.toByteArray(StandardCharsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
-    }
+    fun md5Hex(text: String): String = CarrierCrypto.md5Hex(text)
 
-    fun aesEncrypt(text: String, key: String = REQUEST_KEY, iv: String = IV): String {
-        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        cipher.init(
-            Cipher.ENCRYPT_MODE,
-            SecretKeySpec(key.toByteArray(StandardCharsets.UTF_8), "AES"),
-            IvParameterSpec(iv.toByteArray(StandardCharsets.UTF_8))
-        )
-        return Base64.getEncoder().encodeToString(cipher.doFinal(text.toByteArray(StandardCharsets.UTF_8)))
-    }
+    fun aesEncrypt(text: String, key: String = REQUEST_KEY, iv: String = IV): String =
+        CarrierCrypto.aesCbcEncryptB64(text, key, iv)
 
-    fun aesDecrypt(cipherB64: String, key: String = RESPONSE_KEY, iv: String = IV): String? {
-        return runCatching {
-            val cleaned = cipherB64.replace(Regex("[^A-Za-z0-9+/=]"), "")
-            if (cleaned.isEmpty()) return null
-            val bytes = Base64.getMimeDecoder().decode(cleaned)
-            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-            cipher.init(
-                Cipher.DECRYPT_MODE,
-                SecretKeySpec(key.toByteArray(StandardCharsets.UTF_8), "AES"),
-                IvParameterSpec(iv.toByteArray(StandardCharsets.UTF_8))
-            )
-            String(cipher.doFinal(bytes), StandardCharsets.UTF_8)
-        }.getOrNull()
-    }
+    fun aesDecrypt(cipherB64: String, key: String = RESPONSE_KEY, iv: String = IV): String? =
+        CarrierCrypto.aesCbcDecryptB64(cipherB64, key, iv)
 
     fun clientId(androidId: String, mac: String = "02:00:00:00:00:00"): String {
         val plain = ("oaid|#\$deviceId|#\$$androidId|#\$$mac|#\$null").toByteArray(StandardCharsets.UTF_8)
-        val cipher = Cipher.getInstance("DESede/CBC/PKCS5Padding")
-        cipher.init(
-            Cipher.ENCRYPT_MODE,
-            SecretKeySpec(CLIENT_ID_3DES_KEY, "DESede"),
-            IvParameterSpec(CLIENT_ID_3DES_IV)
-        )
-        return Base64.getEncoder().encodeToString(cipher.doFinal(plain))
+        return CarrierCrypto.desedeCbcEncryptB64(plain, CLIENT_ID_3DES_KEY, CLIENT_ID_3DES_IV)
     }
 
     fun encryptPhone(
@@ -259,26 +231,36 @@ object CmccAppDirectAuth {
         }
         val stamp = fmt.format(Date(nowMillis))
         val plainBytes = ("leadeon${phone.trim()}$stamp").toByteArray(StandardCharsets.UTF_8)
-        val pubSpec = RSAPublicKeySpec(BigInteger(modulusDecimal), BigInteger.valueOf(exponent))
-        val pubKey = KeyFactory.getInstance("RSA").generatePublic(pubSpec)
-        val cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding")
-        cipher.init(Cipher.ENCRYPT_MODE, pubKey)
-        return Base64.getEncoder().encodeToString(cipher.doFinal(plainBytes))
+        return CarrierCrypto.rsaEncryptModulusB64(plainBytes, modulusDecimal, exponent)
     }
 
     /**
      * Preserves embedded `UID`, `ticketID`, and `SessionType` fields when China Mobile packs
      * multiple cookies into one `Set-Cookie` header or rotates only `JSESSIONID`.
      */
-    fun mergeAppCookie(previous: String, setCookieHeaders: List<String>): String {
+    fun mergeAppCookie(
+        previous: String,
+        setCookieHeaders: List<String>,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): String {
         val ordered = LinkedHashMap<String, Pair<String, String>>()
-        val allSources = ArrayList<String>(1 + setCookieHeaders.size).apply {
-            if (previous.isNotBlank()) add(previous)
-            addAll(setCookieHeaders)
-        }
-        for (source in allSources) {
-            if (source.isBlank()) continue
-            for (rawSegment in source.split(';')) {
+        fun applyCookieSource(source: String, isSetCookieHeader: Boolean) {
+            if (source.isBlank()) return
+            val parts = source.split(';')
+            val headerExpired = isSetCookieHeader && parts.drop(1).any { rawAttr ->
+                val attr = rawAttr.trim()
+                when {
+                    attr.startsWith("max-age=", ignoreCase = true) -> {
+                        val secs = attr.substringAfter('=').trim().toLongOrNull()
+                        secs != null && secs <= 0L
+                    }
+                    attr.startsWith("expires=", ignoreCase = true) -> {
+                        HttpClientProvider.isCookieExpiresInPast(attr, nowEpochMs)
+                    }
+                    else -> false
+                }
+            }
+            for (rawSegment in parts) {
                 val segment = rawSegment.trim()
                 if (segment.isEmpty() || '\r' in segment || '\n' in segment) continue
                 val eqIdx = segment.indexOf('=')
@@ -287,7 +269,8 @@ object CmccAppDirectAuth {
                 val value = segment.substring(eqIdx + 1).trim()
                 val lowerKey = key.lowercase(Locale.ROOT)
                 if (key.isEmpty() || lowerKey in COOKIE_ATTR_NAMES) continue
-                val isDeleted = value.isEmpty() ||
+                val isDeleted = headerExpired ||
+                    value.isEmpty() ||
                     value == "\"\"" ||
                     value.equals("deleted", ignoreCase = true) ||
                     value.equals("null", ignoreCase = true) ||
@@ -300,6 +283,10 @@ object CmccAppDirectAuth {
                     ordered[lowerKey] = key to value
                 }
             }
+        }
+        applyCookieSource(previous, isSetCookieHeader = false)
+        for (hdr in setCookieHeaders) {
+            applyCookieSource(hdr, isSetCookieHeader = true)
         }
         return ordered.values.joinToString("; ") { "${it.first}=${it.second}" }
     }
@@ -1250,7 +1237,7 @@ object CmccAppDirectAuth {
                             lastRefreshPingByAccount[account.id] = nowMs
                         }
                     } else if (pingOut.retCode in AUTH_EXPIRED_CODES) {
-                        invalidatedCookieByAccount[account.id] = sessionCookie
+                        if (account.id.isNotBlank()) invalidatedCookieByAccount[account.id] = sessionCookie
                         when (val renewed = renewViaNewUamAuthLogin(account.id, ctx, sessionCookie, diagnostics)) {
                             is RenewOutcome.Success -> {
                                 sessionCookie = renewed.cookie
@@ -1279,7 +1266,7 @@ object CmccAppDirectAuth {
         }
         if (flowOut.retCode in AUTH_EXPIRED_CODES && !didSilentRenew) {
             diagnostics.appendLine("cmcc_direct.flow expired (${flowOut.retCode}), renewing via newuamauthlogin")
-            invalidatedCookieByAccount[account.id] = sessionCookie
+            if (account.id.isNotBlank()) invalidatedCookieByAccount[account.id] = sessionCookie
             when (val renewed = renewViaNewUamAuthLogin(account.id, ctx, sessionCookie, diagnostics)) {
                 is RenewOutcome.Success -> {
                     sessionCookie = renewed.cookie
@@ -1311,16 +1298,20 @@ object CmccAppDirectAuth {
 
         val flowRspBody = parseRspBodyObject(flowOut.json) ?: flowOut.json
         if (flowOut.retCode != "000000" || flowRspBody == null) {
-            val isAuthDead = flowOut.retCode in AUTH_EXPIRED_CODES || flowOut.retCode == "420000"
+            val isAuthDead = flowOut.retCode in AUTH_EXPIRED_CODES
             val msg = if (flowOut.retCode == "420000") {
                 "该号码已在其他设备登录中国移动官方 App（420000 单设备互斥），请重新验证码登录"
             } else {
                 "移动 App 余量查询失败：${flowOut.retCode} ${flowOut.retDesc}".trim()
             }
+            val errRotatedToken = serializeRefreshToken(ctx).takeIf { it != account.token.trim() }
+            val errUpdatedCookie = MobileClient.diffCookie(account.cookie, sessionCookie)
             return QueryResult.Error(
                 message = msg,
                 authExpired = isAuthDead,
-                rawDiagnostic = diagnostics.toString().trim()
+                rawDiagnostic = diagnostics.toString().trim(),
+                updatedCookie = if (!isAuthDead) errUpdatedCookie else null,
+                updatedToken = if (!isAuthDead) errRotatedToken else null
             )
         }
 
@@ -1336,7 +1327,7 @@ object CmccAppDirectAuth {
                 voiceRemainMinutes = nativeVoiceRemain
             )
         } else {
-            MobileClient.extractMobileFlowFromJsonInternal(flowRspBody)
+            MobileClient.extractMobileFlowFromJsonInternal(flowRspBody, is20085Schema = true)
         }
         if (nativeVoiceRemain >= 0.0 && parsed.voiceRemainMinutes < 0.0) {
             parsed = parsed.copy(voiceRemainMinutes = nativeVoiceRemain)
@@ -1433,10 +1424,14 @@ object CmccAppDirectAuth {
             pointsText = ptsText
         )
         if (!parsed.hasData()) {
+            val errRotatedToken = serializeRefreshToken(ctx).takeIf { it != account.token.trim() }
+            val errUpdatedCookie = MobileClient.diffCookie(account.cookie, sessionCookie)
             return QueryResult.Error(
                 message = "移动 App 接口返回成功但未解析到流量明细",
                 authExpired = false,
-                rawDiagnostic = diagnostics.toString().trim()
+                rawDiagnostic = diagnostics.toString().trim(),
+                updatedCookie = errUpdatedCookie,
+                updatedToken = errRotatedToken
             )
         }
 

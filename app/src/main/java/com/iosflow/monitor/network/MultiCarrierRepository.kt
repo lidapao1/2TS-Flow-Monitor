@@ -119,6 +119,7 @@ object MultiCarrierRepository : CarrierRepository {
         if (account.id.isBlank()) return account
         val fwd = forwardedByAccount[account.id] ?: return account
         val nextCookie = if (fwd.latestCookie.isNotBlank() &&
+            account.cookie.isNotBlank() &&
             (account.cookie in fwd.knownCookies || account.cookie == fwd.latestCookie)
         ) {
             fwd.latestCookie
@@ -126,14 +127,15 @@ object MultiCarrierRepository : CarrierRepository {
             account.cookie
         }
         val nextToken = if (fwd.latestToken.isNotBlank() &&
+            account.token.isNotBlank() &&
             (account.token in fwd.knownTokens || account.token == fwd.latestToken)
         ) {
             fwd.latestToken
         } else {
             account.token
         }
-        val nextAppId = fwd.latestAppId.ifBlank { account.appId }
-        val nextExtra = fwd.latestExtraJson.ifBlank { account.extraJson }
+        val nextAppId = if (fwd.latestAppId.isNotBlank() && account.appId.isBlank()) fwd.latestAppId else account.appId
+        val nextExtra = if (fwd.latestExtraJson.isNotBlank() && account.extraJson.isBlank()) fwd.latestExtraJson else account.extraJson
         return if (nextCookie == account.cookie &&
             nextToken == account.token &&
             nextAppId == account.appId &&
@@ -171,13 +173,13 @@ object MultiCarrierRepository : CarrierRepository {
             val prevKnownTokens = prev?.knownTokens.orEmpty()
             val mergedCookies = LinkedHashSet<String>(prevKnownCookies).apply {
                 if (newCookie.isNotEmpty()) {
-                    add(previousCookie)
+                    if (previousCookie.isNotBlank()) add(previousCookie)
                     add(newCookie)
                 }
             }.toList().takeLast(MAX_HISTORY_PER_FIELD).toSet()
             val mergedTokens = LinkedHashSet<String>(prevKnownTokens).apply {
                 if (newToken.isNotEmpty()) {
-                    add(previousToken)
+                    if (previousToken.isNotBlank()) add(previousToken)
                     add(newToken)
                 }
             }.toList().takeLast(MAX_HISTORY_PER_FIELD).toSet()
@@ -198,6 +200,8 @@ object MultiCarrierRepository : CarrierRepository {
             lastBalanceFetchMsByAccount.remove(accountId)
             lastPointsFetchMsByAccount.remove(accountId)
             forceAssetFetchAccounts.remove(accountId)
+            accountMutexes.remove(accountId)
+            MobileSilentReauthHelper.clearHardFail(accountId)
         }
         MobileClient.invalidateAccountCache(accountId, phone)
         UnicomClient.invalidateAccountCache(accountId)
@@ -217,14 +221,29 @@ object MultiCarrierRepository : CarrierRepository {
                 Carrier.MOBILE -> MobileClient.queryFlow(effectiveAccount)
             }
 
-            if (account.id.isNotBlank() && result is QueryResult.Success) {
-                recordCredentialRotation(
-                    accountId = account.id,
-                    previousCookie = effectiveAccount.cookie,
-                    updatedCookie = result.snapshot.updatedCookie,
-                    previousToken = effectiveAccount.token,
-                    updatedToken = result.snapshot.updatedToken
-                )
+            if (account.id.isNotBlank()) {
+                when (result) {
+                    is QueryResult.Success -> {
+                        recordCredentialRotation(
+                            accountId = account.id,
+                            previousCookie = effectiveAccount.cookie,
+                            updatedCookie = result.snapshot.updatedCookie,
+                            previousToken = effectiveAccount.token,
+                            updatedToken = result.snapshot.updatedToken
+                        )
+                    }
+                    is QueryResult.Error -> {
+                        if (!result.updatedCookie.isNullOrBlank() || !result.updatedToken.isNullOrBlank()) {
+                            recordCredentialRotation(
+                                accountId = account.id,
+                                previousCookie = effectiveAccount.cookie,
+                                updatedCookie = result.updatedCookie,
+                                previousToken = effectiveAccount.token,
+                                updatedToken = result.updatedToken
+                            )
+                        }
+                    }
+                }
             }
             result
         }

@@ -718,7 +718,7 @@ fun MonitorScreen(
                     icon = Icons.Rounded.VisibilityOff,
                     iconTint = AppleIndigo,
                     title = "应用内自动避让隐藏",
-                    subtitle = "打开 2TS 界面或告警弹窗时自动隐藏桌面悬浮窗",
+                    subtitle = "打开 2TS 主界面时自动隐藏桌面悬浮窗（告警弹窗不受影响）",
                     trailingContent = {
                         IosSwitch(
                             checked = settings.hideOverlayInApp,
@@ -731,15 +731,13 @@ fun MonitorScreen(
             }
         }
 
-        // Card 2: 自定义与高级设置直达入口
+        // Card 2: 自定义模板与跳点告警直达入口
         item {
             OverlayCustomQuickCard(
                 settings = settings,
                 onUpdateSettings = onUpdateSettings,
                 onOpenStudio = onOpenOverlayStudio,
-                onOpenAlertSheet = onOpenAlertSettings,
-                onOpenAdvancedSheet = onOpenAdvancedSettings,
-                onOpenThemeSheet = onOpenThemeSettings
+                onOpenAlertSheet = onOpenAlertSettings
             )
         }
 
@@ -748,9 +746,9 @@ fun MonitorScreen(
             IosGroupedSection(
                 title = "显示与交互细节",
                 footer = if (showDisplayDetails) {
-                    "样式、透明度与吸附参数修改后实时生效；更多告警阈值与底层开关请点上方卡片「跳点告警弹窗」「高级设置」。"
+                    "样式、透明度、吸附与息屏策略修改后实时生效。"
                 } else {
-                    "已收纳 9 项显示与省电微调，保持悬浮窗页简洁顺滑。"
+                    "已收纳 9 项显示与息屏省电微调，保持悬浮窗页简洁顺滑。"
                 }
             ) {
                 IosRow(
@@ -871,20 +869,46 @@ fun MonitorScreen(
                             )
                         }
                         IosRowDivider()
-                        IosRow(
-                            icon = Icons.Rounded.BatterySaver,
-                            iconTint = AppleGreen,
-                            title = "息屏智能省电降频",
-                            subtitle = "锁屏后自动降频轮询（≥120秒），亮屏即刻刷新",
-                            trailingContent = {
-                                IosSwitch(
-                                    checked = settings.screenOffSlowPoll,
-                                    onCheckedChange = { checked ->
-                                        onUpdateSettings { it.copy(screenOffSlowPoll = checked) }
-                                    }
-                                )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val screenOffModeIdx = when {
+                                settings.energySavingHideWhenScreenOff -> 2
+                                settings.screenOffSlowPoll -> 1
+                                else -> 0
                             }
-                        )
+                            Text(
+                                text = "息屏省电策略",
+                                color = colors.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            IosSegmentedControl(
+                                items = listOf("常驻轮询", "息屏降频", "息屏暂停"),
+                                selectedIndex = screenOffModeIdx,
+                                onSelect = { idx ->
+                                    onUpdateSettings { cur ->
+                                        when (idx) {
+                                            0 -> cur.copy(screenOffSlowPoll = false, energySavingHideWhenScreenOff = false)
+                                            1 -> cur.copy(screenOffSlowPoll = true, energySavingHideWhenScreenOff = false)
+                                            else -> cur.copy(screenOffSlowPoll = true, energySavingHideWhenScreenOff = true)
+                                        }
+                                    }
+                                }
+                            )
+                            Text(
+                                text = when (screenOffModeIdx) {
+                                    0 -> "锁屏保持设定秒数持续轮询（耗电较高）"
+                                    1 -> "锁屏自动降频轮询（≥120秒），亮屏即刻刷新"
+                                    else -> "锁屏隐藏并暂停普通轮询（移动长效保活仍按需续期）"
+                                },
+                                color = colors.textSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
                         IosRowDivider()
                         IosRow(
                             icon = Icons.Rounded.PowerSettingsNew,

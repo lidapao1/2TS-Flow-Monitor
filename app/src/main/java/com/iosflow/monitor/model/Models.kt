@@ -88,7 +88,8 @@ data class FlowDiff(
     val jumpFromBaselineMb: Double,
     val jumpFromPreviousMb: Double,
     val directDeltaFromBaselineMb: Double,
-    val publicFreeDeltaFromBaselineMb: Double
+    val publicFreeDeltaFromBaselineMb: Double,
+    val freeDeltaFromPreviousMb: Double = 0.0
 )
 
 enum class AlertMode(val label: String) {
@@ -263,7 +264,9 @@ sealed class QueryResult {
     data class Error(
         val message: String,
         val authExpired: Boolean = false,
-        val rawDiagnostic: String = ""
+        val rawDiagnostic: String = "",
+        val updatedCookie: String? = null,
+        val updatedToken: String? = null
     ) : QueryResult()
 }
 

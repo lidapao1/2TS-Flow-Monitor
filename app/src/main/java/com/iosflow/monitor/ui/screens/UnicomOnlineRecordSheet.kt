@@ -56,6 +56,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.iosflow.monitor.model.CarrierAccount
 import com.iosflow.monitor.network.UnicomClient
 import com.iosflow.monitor.ui.components.IosSegmentedControl
+import com.iosflow.monitor.ui.components.LiquidGlassCard
 import com.iosflow.monitor.ui.theme.LiquidBackground
 import com.iosflow.monitor.ui.theme.ConfigureEdgeToEdgeDialogWindow
 import com.iosflow.monitor.ui.theme.LocalLiquidColors
@@ -165,7 +166,7 @@ fun UnicomOnlineRecordSheet(
         loadForIndex(selectedDayIdx)
     }
 
-    val barBg = colors.glassSurfaceStrong
+    val barBg = colors.glassSurfaceStrong.copy(alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.88f))
     val curDay = dayOptions[selectedDayIdx]
     val dateLabel = String.format(Locale.US, "%04d-%02d-%02d", curDay.year, curDay.month, curDay.day)
 
@@ -217,7 +218,9 @@ fun UnicomOnlineRecordSheet(
                     )
 
                     Column(
-                        modifier = Modifier.align(Alignment.Center),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(horizontal = 64.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
@@ -351,14 +354,17 @@ fun UnicomOnlineRecordSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     item {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(colors.glassSurfaceStrong)
-                                .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        LiquidGlassCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            cornerRadius = 14.dp,
+                            strong = true
                         ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -588,6 +594,7 @@ fun UnicomOnlineRecordSheet(
                                     lineHeight = 16.sp
                                 )
                             }
+                            }
                         }
                     }
 
@@ -606,18 +613,23 @@ fun UnicomOnlineRecordSheet(
                         items(displayedRecords) { entry ->
                             val isFree = isFreeFlowType(entry.flowType)
                             val tagColor = if (isFree) Color(0xFF16A34A) else Color(0xFFE6931E)
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(colors.glassSurfaceStrong)
-                                    .clickable(enabled = entry.webSite.isNotBlank()) {
+                            LiquidGlassCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                cornerRadius = 12.dp,
+                                strong = true,
+                                onClick = if (entry.webSite.isNotBlank()) {
+                                    {
                                         clipboardManager.setText(AnnotatedString(entry.webSite.trim()))
                                         copiedTip = "HOST:${entry.webSite.trim()}"
                                     }
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                } else null
                             ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -654,6 +666,7 @@ fun UnicomOnlineRecordSheet(
                                         color = colors.textTertiary,
                                         fontSize = 11.5.sp
                                     )
+                                }
                                 }
                             }
                         }

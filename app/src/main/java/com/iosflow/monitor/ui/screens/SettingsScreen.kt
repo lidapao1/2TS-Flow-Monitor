@@ -290,9 +290,9 @@ fun SettingsScreen(
                 IosRow(
                     icon = Icons.Rounded.AccessAlarm,
                     iconTint = if (isExactAlarmAllowed) SettingsAppleGreen else SettingsAppleOrange,
-                    title = "精准定时保活 (防 30 分钟断线)",
+                    title = "Doze 精准定时保活",
                     subtitle = if (isExactAlarmAllowed) {
-                        "已授权 4 分钟 Doze 精准唤醒续触移动会话"
+                        "已授权 4 分钟 Doze 精准唤醒，防 30 分钟断线"
                     } else {
                         "建议开启闹钟与提醒权限，防止息屏省电延迟超 30 分钟断线"
                     },
@@ -334,7 +334,7 @@ fun SettingsScreen(
                 IosRow(
                     icon = Icons.Rounded.NotificationsActive,
                     iconTint = if (webhookConfigured) SettingsAppleGreen else SettingsAppleBlue,
-                    title = "远程告警推送 (Webhook)",
+                    title = "Webhook 远程推送",
                     subtitle = if (webhookConfigured) {
                         RedactedLogFormatter.redact(settings.webhookUrl)
                     } else {
@@ -466,11 +466,14 @@ private fun WebhookConfigDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        val modalBg = colors.glassSurfaceStrong.copy(
+            alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.92f)
+        )
         Column(
             modifier = Modifier
                 .width(326.dp)
                 .clip(shape)
-                .background(colors.glassSurfaceStrong, shape)
+                .background(modalBg, shape)
                 .border(0.5.dp, borderColor, shape)
         ) {
             Column(

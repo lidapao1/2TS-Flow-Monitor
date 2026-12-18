@@ -25,7 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -81,6 +81,7 @@ import com.iosflow.monitor.ui.components.IosGroupedSection
 import com.iosflow.monitor.ui.components.IosRow
 import com.iosflow.monitor.ui.components.IosRowDivider
 import com.iosflow.monitor.ui.components.IosSegmentedControl
+import com.iosflow.monitor.ui.components.LiquidGlassCard
 import com.iosflow.monitor.ui.theme.LiquidBackground
 import com.iosflow.monitor.ui.theme.ConfigureEdgeToEdgeDialogWindow
 import com.iosflow.monitor.ui.theme.LocalLiquidColors
@@ -112,7 +113,7 @@ fun CacheLogViewerSheet(
     val clipboard = LocalClipboardManager.current
     var tabIdx by remember { mutableIntStateOf(0) } // 0=流量快照 1=请求日志 2=错误日志
 
-    val barBg = colors.glassSurfaceStrong
+    val barBg = colors.glassSurfaceStrong.copy(alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.88f))
     val timeFmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
 
     Dialog(
@@ -339,7 +340,7 @@ fun CacheLogViewerSheet(
                                 }
                             }
                         } else {
-                            items(requestLogs, key = { "${it.timestampMillis}_${it.summary}" }) { entry ->
+                            itemsIndexed(requestLogs, key = { idx, it -> "req_${idx}_${it.timestampMillis}" }) { _, entry ->
                                 CacheEntryCard(
                                     entry = entry,
                                     timeFmt = timeFmt,
@@ -370,7 +371,7 @@ fun CacheLogViewerSheet(
                                 }
                             }
                         } else {
-                            items(errorLogs, key = { "${it.timestampMillis}_${it.summary}" }) { entry ->
+                            itemsIndexed(errorLogs, key = { idx, it -> "err_${idx}_${it.timestampMillis}" }) { _, entry ->
                                 CacheEntryCard(
                                     entry = entry,
                                     timeFmt = timeFmt,
@@ -397,18 +398,19 @@ private fun CacheEntryCard(
     onCopy: () -> Unit
 ) {
     val colors = LocalLiquidColors.current
-    val cardBg = colors.glassSurface
     val badgeColor = if (entry.isError) ToolRed else ToolGreen
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(cardBg)
-            .border(0.5.dp, colors.dividerColor, RoundedCornerShape(14.dp))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+    LiquidGlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 14.dp,
+        strong = false
     ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -484,6 +486,7 @@ private fun CacheEntryCard(
                 Text("脱敏复制", color = ToolBlue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
             }
         }
+        }
     }
 }
 
@@ -533,11 +536,18 @@ private val PUBLIC_SERVICE_LINKS = listOf(
     BuiltInServiceEntry("工信部一证通查", "查询名下手机卡及互联网账号数量", "https://getsimnum.caict.ac.cn", null)
 )
 
+private data class OpenedWebEntry(
+    val title: String,
+    val url: String,
+    val carrier: Carrier?
+)
+
 @Composable
 fun CarrierServicePortalSheet(
     settings: MonitorSettings,
     accounts: List<CarrierAccount>,
     activeCarrier: Carrier,
+    activeAccountId: String? = null,
     onUpdateSettings: ((MonitorSettings) -> MonitorSettings) -> Unit,
     onOpenUnicomOnlineRecords: () -> Unit,
     onShowToast: (String) -> Unit,
@@ -552,14 +562,14 @@ fun CarrierServicePortalSheet(
         }
     }
     var selectedTab by remember { mutableIntStateOf(initialTab) }
-    var activeWebEntry by remember { mutableStateOf<Pair<String, Carrier?>?>(null) }
+    var activeWebEntry by remember { mutableStateOf<OpenedWebEntry?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
 
     val customLinks = remember(settings.customServiceLinksJson) {
         BackupCodec.parseCustomServiceLinks(settings.customServiceLinksJson)
     }
 
-    val barBg = colors.glassSurfaceStrong
+    val barBg = colors.glassSurfaceStrong.copy(alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.88f))
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -666,8 +676,7 @@ fun CarrierServicePortalSheet(
                                             onDismiss()
                                             onOpenUnicomOnlineRecords()
                                         } else {
-                                            activeWebEntry = item.title to item.carrier
-                                            PendingServiceUrlState.url = item.url
+                                            activeWebEntry = OpenedWebEntry(item.title, item.url, item.carrier)
                                         }
                                     }
                                 )
@@ -686,8 +695,7 @@ fun CarrierServicePortalSheet(
                                     subtitle = item.subtitle,
                                     showChevron = true,
                                     onClick = {
-                                        PendingServiceUrlState.url = item.url
-                                        activeWebEntry = item.title to null
+                                        activeWebEntry = OpenedWebEntry(item.title, item.url, null)
                                     }
                                 )
                             }
@@ -731,8 +739,7 @@ fun CarrierServicePortalSheet(
                                             )
                                         },
                                         onClick = {
-                                            PendingServiceUrlState.url = link.url
-                                            activeWebEntry = link.title to c
+                                            activeWebEntry = OpenedWebEntry(link.title, link.url, c)
                                         }
                                     )
                                 }
@@ -746,12 +753,17 @@ fun CarrierServicePortalSheet(
     }
 
     val opened = activeWebEntry
-    if (opened != null && PendingServiceUrlState.url.isNotBlank()) {
-        val targetCarrier = opened.second
-        val targetAcc = accounts.firstOrNull { targetCarrier != null && it.carrier == targetCarrier && it.cookie.isNotBlank() }
+    if (opened != null && opened.url.isNotBlank()) {
+        val targetCarrier = opened.carrier
+        val targetAcc = if (targetCarrier == null) {
+            null
+        } else {
+            accounts.firstOrNull { it.id == activeAccountId && it.carrier == targetCarrier && it.cookie.isNotBlank() }
+                ?: accounts.firstOrNull { it.carrier == targetCarrier && it.cookie.isNotBlank() }
+        }
         AuthenticatedServiceWebDialog(
-            title = opened.first,
-            url = PendingServiceUrlState.url,
+            title = opened.title,
+            url = opened.url,
             carrier = targetCarrier,
             cookie = targetAcc?.cookie.orEmpty(),
             onDismiss = { activeWebEntry = null }
@@ -788,10 +800,6 @@ fun CarrierServicePortalSheet(
     }
 }
 
-private object PendingServiceUrlState {
-    var url: String = ""
-}
-
 @Composable
 private fun AddCustomServiceLinkDialog(
     onSave: (String, String) -> Unit,
@@ -801,11 +809,12 @@ private fun AddCustomServiceLinkDialog(
     var title by remember { mutableStateOf("") }
     var url by remember { mutableStateOf("https://") }
     Dialog(onDismissRequest = onDismiss) {
+        val dialogBg = colors.glassSurfaceStrong.copy(alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.92f))
         Column(
             modifier = Modifier
                 .width(320.dp)
                 .clip(RoundedCornerShape(16.dp))
-                .background(colors.glassSurfaceStrong)
+                .background(dialogBg)
                 .border(0.5.dp, colors.dividerColor, RoundedCornerShape(16.dp))
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -879,7 +888,7 @@ private fun AddCustomServiceLinkDialog(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun AuthenticatedServiceWebDialog(
+internal fun AuthenticatedServiceWebDialog(
     title: String,
     url: String,
     carrier: Carrier?,

@@ -21,6 +21,7 @@ import com.iosflow.monitor.service.FloatWindowService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
@@ -38,18 +39,22 @@ class FlowAppWidgetProvider : AppWidgetProvider() {
         if (intent.action == ACTION_WIDGET_REFRESH) {
             val pendingResult = goAsync()
             val appContext = context.applicationContext
-            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            scope.launch {
                 try {
                     val storage = FlowStorage.getInstance(appContext)
                     val acc = storage.activeAccount
                     if (acc != null) {
-                        when (val res = withTimeoutOrNull(24_000L) { MultiCarrierRepository.queryFlow(acc) }) {
+                        when (val res = withTimeoutOrNull(8_500L) { MultiCarrierRepository.queryFlow(acc) }) {
                             is QueryResult.Success -> {
                                 storage.recordSnapshot(res.snapshot)
                                 storage.setAccountQueryError(acc.id, null)
                                 storage.setDiagnosticLog("[桌面小组件][${acc.carrier.displayName}] 刷新成功\n${res.snapshot.rawSummary}")
                             }
                             is QueryResult.Error -> {
+                                if (!res.updatedCookie.isNullOrBlank() || !res.updatedToken.isNullOrBlank()) {
+                                    storage.updateAccountCookieSilently(acc.id, res.updatedCookie.orEmpty(), res.updatedToken)
+                                }
                                 storage.setAccountQueryError(acc.id, res.message)
                             }
                             null -> Unit
@@ -58,6 +63,7 @@ class FlowAppWidgetProvider : AppWidgetProvider() {
                     updateAll(appContext)
                 } finally {
                     runCatching { pendingResult.finish() }
+                    scope.cancel()
                 }
             }
         } else if (intent.action == ACTION_WIDGET_SWITCH_ACCOUNT) {
@@ -72,20 +78,23 @@ class FlowAppWidgetProvider : AppWidgetProvider() {
                 val isStale = cached == null || (System.currentTimeMillis() - cached.queryTimeMillis >= 45_000L)
                 updateAll(appContext)
                 if (storage.isOverlayRunning.value) {
-                    FloatWindowService.sendAction(appContext, FloatWindowService.ACTION_APPLY_SETTINGS)
                     if (isStale) {
                         FloatWindowService.sendAction(appContext, FloatWindowService.ACTION_REFRESH_NOW)
                     }
                 } else if (isStale) {
                     val pendingResult = goAsync()
-                    CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                    scope.launch {
                         try {
-                            when (val res = withTimeoutOrNull(24_000L) { MultiCarrierRepository.queryFlow(next) }) {
+                            when (val res = withTimeoutOrNull(8_500L) { MultiCarrierRepository.queryFlow(next) }) {
                                 is QueryResult.Success -> {
                                     storage.recordSnapshot(res.snapshot)
                                     storage.setAccountQueryError(next.id, null)
                                 }
                                 is QueryResult.Error -> {
+                                    if (!res.updatedCookie.isNullOrBlank() || !res.updatedToken.isNullOrBlank()) {
+                                        storage.updateAccountCookieSilently(next.id, res.updatedCookie.orEmpty(), res.updatedToken)
+                                    }
                                     if (res.authExpired) {
                                         storage.setAccountQueryError(next.id, res.message)
                                     }
@@ -95,6 +104,7 @@ class FlowAppWidgetProvider : AppWidgetProvider() {
                             updateAll(appContext)
                         } finally {
                             runCatching { pendingResult.finish() }
+                            scope.cancel()
                         }
                     }
                 }
@@ -119,12 +129,18 @@ class FlowAppWidgetProvider : AppWidgetProvider() {
                 if (ids.isEmpty()) return
 
                 val storage = FlowStorage.getInstance(appContext)
+                val curSettings = storage.settings.value
                 val account = storage.activeAccount
                 val snapshot = storage.latestSnapshot.value?.takeIf { account != null && it.accountId == account.id }
+                val baseSnap = storage.baselineSnapshot.value?.takeIf { account != null && it.accountId == account.id }
+                val prevSnap = storage.previousSnapshot.value?.takeIf { account != null && it.accountId == account.id }
                 val diff = FlowCalculator.computeDiff(
-                    storage.baselineSnapshot.value,
-                    storage.previousSnapshot.value,
-                    snapshot
+                    baseline = baseSnap,
+                    previous = prevSnap,
+                    current = snapshot,
+                    unlimitedCountAsFree = curSettings.unlimitedCountAsFree,
+                    provinceCountAsFree = curSettings.provinceCountAsFree,
+                    includePublicFreeInDelta = curSettings.includePublicFreeInDelta
                 )
 
                 val views = RemoteViews(appContext.packageName, R.layout.widget_flow_card)
@@ -149,8 +165,12 @@ class FlowAppWidgetProvider : AppWidgetProvider() {
                 if (snapshot != null) {
                     val quotaDisplay = FlowCalculator.resolvePrimaryQuotaDisplay(snapshot)
                     val jumpMb = diff?.jumpFromBaselineMb ?: 0.0
-                    val freeMb = ((diff?.directDeltaFromBaselineMb ?: 0.0) +
-                        (diff?.publicFreeDeltaFromBaselineMb ?: 0.0)).coerceAtLeast(0.0)
+                    val pubFreeDelta = if (curSettings.includePublicFreeInDelta) {
+                        diff?.publicFreeDeltaFromBaselineMb ?: 0.0
+                    } else {
+                        0.0
+                    }
+                    val freeMb = ((diff?.directDeltaFromBaselineMb ?: 0.0) + pubFreeDelta).coerceAtLeast(0.0)
                     views.setTextViewText(R.id.widget_remain_label, quotaDisplay.label)
                     views.setTextViewText(R.id.widget_remain_val, quotaDisplay.valueText)
                     views.setTextColor(

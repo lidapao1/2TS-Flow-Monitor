@@ -36,13 +36,18 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -67,8 +72,12 @@ import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 private data class DecodedSliderBitmaps(
-    val bgBitmap: Bitmap,
-    val sliderBitmap: Bitmap,
+    val bgImage: ImageBitmap,
+    val sliderImage: ImageBitmap,
+    val bgWidth: Int,
+    val bgHeight: Int,
+    val sliderWidth: Int,
+    val sliderHeight: Int,
     val opaqueLeft: Int,
     val opaqueWidth: Int,
     val isFullCanvasOverlay: Boolean
@@ -105,8 +114,12 @@ fun NativeSliderVerifyDialog(
                 val (left, width) = findOpaqueHorizontalBounds(slider)
                 val fullCanvas = slider.width >= (bg.width * 0.9f)
                 DecodedSliderBitmaps(
-                    bgBitmap = bg,
-                    sliderBitmap = slider,
+                    bgImage = bg.asImageBitmap(),
+                    sliderImage = slider.asImageBitmap(),
+                    bgWidth = bg.width,
+                    bgHeight = bg.height,
+                    sliderWidth = slider.width,
+                    sliderHeight = slider.height,
                     opaqueLeft = left,
                     opaqueWidth = width,
                     isFullCanvasOverlay = fullCanvas
@@ -241,7 +254,7 @@ fun NativeSliderVerifyDialog(
                     val bitmaps = decoded
                     if (bitmaps != null) {
                         Image(
-                            bitmap = bitmaps.bgBitmap.asImageBitmap(),
+                            bitmap = bitmaps.bgImage,
                             contentDescription = "验证码背景图",
                             contentScale = ContentScale.FillBounds,
                             modifier = Modifier.fillMaxSize()
@@ -249,25 +262,16 @@ fun NativeSliderVerifyDialog(
 
                         val boxW = canvasSizePx.width.toFloat().coerceAtLeast(1f)
                         val boxH = canvasSizePx.height.toFloat().coerceAtLeast(1f)
-                        val bgW = bitmaps.bgBitmap.width.toFloat().coerceAtLeast(1f)
-                        val bgH = bitmaps.bgBitmap.height.toFloat().coerceAtLeast(1f)
+                        val bgW = bitmaps.bgWidth.toFloat().coerceAtLeast(1f)
+                        val bgH = bitmaps.bgHeight.toFloat().coerceAtLeast(1f)
 
-                        val pieceWidthFraction = bitmaps.sliderBitmap.width.toFloat() / bgW
-                        val pieceHeightFraction = bitmaps.sliderBitmap.height.toFloat() / bgH
+                        val pieceWidthFraction = bitmaps.sliderWidth.toFloat() / bgW
+                        val pieceHeightFraction = bitmaps.sliderHeight.toFloat() / bgH
                         val pieceDrawW = boxW * pieceWidthFraction
                         val pieceDrawH = boxH * pieceHeightFraction
 
-                        val translationXPx = if (bitmaps.isFullCanvasOverlay && bitmaps.opaqueLeft > 4) {
-                            val maxBgOffset = (bgW - bitmaps.opaqueWidth.toFloat()).coerceAtLeast(1f)
-                            val bmpShiftX = dragFraction * maxBgOffset - bitmaps.opaqueLeft.toFloat()
-                            bmpShiftX * (boxW / bgW)
-                        } else {
-                            val maxTravel = (boxW - pieceDrawW).coerceAtLeast(0f)
-                            dragFraction * maxTravel
-                        }
-
                         Image(
-                            bitmap = bitmaps.sliderBitmap.asImageBitmap(),
+                            bitmap = bitmaps.sliderImage,
                             contentDescription = "验证码拼图滑块",
                             contentScale = ContentScale.FillBounds,
                             modifier = Modifier
@@ -277,7 +281,14 @@ fun NativeSliderVerifyDialog(
                                     height = with(density) { pieceDrawH.toDp() }
                                 )
                                 .graphicsLayer {
-                                    translationX = translationXPx
+                                    translationX = if (bitmaps.isFullCanvasOverlay && bitmaps.opaqueLeft > 4) {
+                                        val maxBgOffset = (bgW - bitmaps.opaqueWidth.toFloat()).coerceAtLeast(1f)
+                                        val bmpShiftX = dragFraction * maxBgOffset - bitmaps.opaqueLeft.toFloat()
+                                        bmpShiftX * (boxW / bgW)
+                                    } else {
+                                        val maxTravel = (boxW - pieceDrawW).coerceAtLeast(0f)
+                                        dragFraction * maxTravel
+                                    }
                                 }
                         )
                     } else if (decodeFailed) {
@@ -337,10 +348,11 @@ fun NativeSliderVerifyDialog(
                     .coerceIn(20, 280)
                 val maxTargetTravel = (targetBgW - targetTplW).coerceAtLeast(1f)
 
-                var startMs by remember(challenge.verificationId) { mutableStateOf(0L) }
+                var startMs by remember(challenge.verificationId) { mutableLongStateOf(0L) }
                 var cumY by remember(challenge.verificationId) { mutableFloatStateOf(0f) }
                 var lastYNorm by remember(challenge.verificationId) { mutableIntStateOf(0) }
                 val gesturePoints = remember(challenge.verificationId) { mutableListOf<NativeSliderTrackPoint>() }
+                val fillTint = colors.accentBlue
 
                 Box(
                     modifier = Modifier
@@ -350,26 +362,29 @@ fun NativeSliderVerifyDialog(
                         .background(trackBg)
                         .border(0.75.dp, colors.dividerColor, CircleShape)
                         .onSizeChanged { trackWidthPx = it.width.toFloat() }
+                        .drawBehind {
+                            val fillWidthPx = (knobOffsetPx + knobSizePx * 0.5f).coerceIn(0f, size.width)
+                            if (fillWidthPx > 0.5f) {
+                                val r = size.height * 0.5f
+                                drawRoundRect(
+                                    color = fillTint.copy(alpha = if (isDragging) 0.24f else 0.14f),
+                                    size = Size(fillWidthPx, size.height),
+                                    cornerRadius = CornerRadius(r, r)
+                                )
+                            }
+                        }
                 ) {
-                    // Blue active fill bar behind the knob
-                    val fillWidthPx = (knobOffsetPx + knobSizePx * 0.5f).coerceIn(0f, trackWidthPx)
-                    Box(
+                    Text(
+                        text = "按住并向右拖动滑块对齐缺口",
+                        color = colors.textSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
                         modifier = Modifier
-                            .fillMaxHeight()
-                            .width(with(density) { fillWidthPx.toDp() })
-                            .clip(CircleShape)
-                            .background(colors.accentBlue.copy(alpha = if (isDragging) 0.24f else 0.14f))
+                            .align(Alignment.Center)
+                            .graphicsLayer {
+                                alpha = if (dragFraction < 0.08f && !isSubmitting) 1f else 0f
+                            }
                     )
-
-                    if (dragFraction < 0.08f && !isSubmitting) {
-                        Text(
-                            text = "按住并向右拖动滑块对齐缺口",
-                            color = colors.textSecondary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.align(Alignment.Center)
-                        )
-                    }
 
                     // Draggable Thumb Knob
                     Box(

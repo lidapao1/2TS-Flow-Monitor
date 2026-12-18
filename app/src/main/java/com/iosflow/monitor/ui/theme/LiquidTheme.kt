@@ -3,6 +3,7 @@ package com.iosflow.monitor.ui.theme
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.os.Build
+import android.util.LruCache
 import android.view.WindowInsets as AndroidWindowInsets
 import android.view.WindowManager
 import androidx.compose.foundation.Canvas
@@ -300,6 +301,8 @@ fun LiquidGlassTheme(
     }
 }
 
+private val BlurredWallpaperCache = object : LruCache<String, ImageBitmap>(6) {}
+
 @Composable
 fun LiquidBackground(
     modifier: Modifier = Modifier,
@@ -310,31 +313,40 @@ fun LiquidBackground(
     val storage = remember(context) { FlowStorage.getInstance(context) }
     val settings by storage.settings.collectAsStateWithLifecycle()
     val bgRevision by storage.themeBgRevision.collectAsStateWithLifecycle()
-    var wallpaperBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    val safeRadius = settings.customAppBgBlurDp.coerceIn(0, 25)
+    val cacheKey = if (settings.customAppBgEnabled) {
+        "${settings.themePackId}|${settings.activeBgSource}|$safeRadius|$bgRevision"
+    } else {
+        ""
+    }
+    var wallpaperBitmap by remember(cacheKey) {
+        mutableStateOf(if (cacheKey.isNotEmpty()) BlurredWallpaperCache.get(cacheKey) else null)
+    }
 
-    LaunchedEffect(
-        settings.customAppBgEnabled,
-        settings.themePackId,
-        settings.activeBgSource,
-        settings.customAppBgBlurDp,
-        bgRevision
-    ) {
-        wallpaperBitmap = if (settings.customAppBgEnabled) {
-            withContext(Dispatchers.Default) {
-                val decoded = ThemeBitmapLoader.loadActiveBackgroundBitmap(context, settings, 1440)
-                    ?: return@withContext null
-                val safeRadius = settings.customAppBgBlurDp.coerceIn(0, 25)
-                val finalBmp = if (safeRadius > 0) {
-                    val blurred = fastStackBoxBlur(decoded, safeRadius)
-                    if (blurred !== decoded) decoded.recycle()
-                    blurred
-                } else {
-                    decoded
-                }
-                finalBmp.asImageBitmap()
+    LaunchedEffect(cacheKey) {
+        if (cacheKey.isEmpty()) {
+            wallpaperBitmap = null
+            return@LaunchedEffect
+        }
+        val cached = BlurredWallpaperCache.get(cacheKey)
+        if (cached != null) {
+            wallpaperBitmap = cached
+            return@LaunchedEffect
+        }
+        wallpaperBitmap = withContext(Dispatchers.Default) {
+            BlurredWallpaperCache.get(cacheKey)?.let { return@withContext it }
+            val decoded = ThemeBitmapLoader.loadActiveBackgroundBitmap(context, settings, 1440)
+                ?: return@withContext null
+            val finalBmp = if (safeRadius > 0) {
+                val blurred = fastStackBoxBlur(decoded, safeRadius)
+                if (blurred !== decoded) decoded.recycle()
+                blurred
+            } else {
+                decoded
             }
-        } else {
-            null
+            finalBmp.asImageBitmap().also { img ->
+                BlurredWallpaperCache.put(cacheKey, img)
+            }
         }
     }
 

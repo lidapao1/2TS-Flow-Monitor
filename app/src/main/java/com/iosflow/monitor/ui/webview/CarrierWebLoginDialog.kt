@@ -257,11 +257,36 @@ private const val JS_SCAN_PHONE = """
 })();
 """
 
+internal class CarrierWebJsBridge(
+    private val onFlowJsonCallback: (String, String) -> Unit,
+    private val onPhoneDetectedCallback: (String) -> Unit,
+    private val onH5GatewayTraceCallback: (String) -> Unit
+) {
+    @JavascriptInterface
+    fun onFlowJson(url: String, jsonText: String) {
+        onFlowJsonCallback(url, jsonText)
+    }
+
+    @JavascriptInterface
+    fun onPhoneDetected(phone: String) {
+        onPhoneDetectedCallback(phone)
+    }
+
+    @JavascriptInterface
+    fun onH5GatewayTrace(rawTraceOrXk: String) {
+        onH5GatewayTraceCallback(rawTraceOrXk)
+    }
+}
+
 /**
  * iOS ASWebAuthenticationSession / Safari In-App Sheet modal dialog with an embedded WebView
  * for carrier H5 login, passive XHR/fetch flow JSON observation, 11-digit phone detection,
  * and multi-domain cookie extraction.
  */
+private fun attachCarrierJsBridge(webView: WebView, bridge: CarrierWebJsBridge) {
+    webView.addJavascriptInterface(bridge, "IosFlowBridge")
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun CarrierWebLoginDialog(
@@ -312,9 +337,24 @@ fun CarrierWebLoginDialog(
     fun performAutoExtract(activeUrl: String?) {
         if (autoExtractedOnce || isDisposed) return
         CookieManager.getInstance().flush()
-        val resolvedUrl = activeUrl ?: currentUrl
+        val resolvedUrl = currentUrl.ifBlank { activeUrl.orEmpty() }
+        if (isCarrierLoginGateUrl(carrier, resolvedUrl) && capturedExtraJson.isBlank()) {
+            // Re-check against cookies only if genuine SSO/auth cookie already landed on login domain
+            val checkMerged = collectCarrierCookies(carrier, resolvedUrl)
+            if (!hasUsableExtractedCarrierCredential(carrier, resolvedUrl, checkMerged, capturedExtraJson)) {
+                return
+            }
+        }
         val merged = collectCarrierCookies(carrier, resolvedUrl)
-        if (merged.isBlank()) return
+        if (!hasUsableExtractedCarrierCredential(
+                carrier = carrier,
+                activeUrl = resolvedUrl,
+                mergedCookie = merged,
+                capturedExtraJson = capturedExtraJson
+            )
+        ) {
+            return
+        }
         autoExtractedOnce = true
         liveCookie = merged
         val finalExtra = enrichExtractedExtraJsonForWebLogin(
@@ -352,13 +392,12 @@ fun CarrierWebLoginDialog(
         }
     }
 
-    val bridge = remember(carrier) {
-        object {
-            @JavascriptInterface
-            fun onFlowJson(url: String, jsonText: String) {
+    val bridge: CarrierWebJsBridge = remember(carrier) {
+        CarrierWebJsBridge(
+            onFlowJsonCallback = { url, jsonText ->
                 val trimmed = jsonText.trim()
-                if (trimmed.isEmpty() || trimmed.length > 512_000) return
-                if (trimmed == "\"999999\"" || trimmed == "999999") return
+                if (trimmed.isEmpty() || trimmed.length > 512_000) return@CarrierWebJsBridge
+                if (trimmed == "\"999999\"" || trimmed == "999999") return@CarrierWebJsBridge
                 mainHandler.post {
                     if (isDisposed) return@post
                     val isUnicomFlowUrl = url.contains("queryOcsPackageFlow", ignoreCase = true)
@@ -404,10 +443,8 @@ fun CarrierWebLoginDialog(
                         scheduleDelayedAutoExtract(currentUrl, 1200L)
                     }
                 }
-            }
-
-            @JavascriptInterface
-            fun onPhoneDetected(phone: String) {
+            },
+            onPhoneDetectedCallback = { phone ->
                 val clean = phone.trim()
                 if (PHONE_PATTERN.matches(clean)) {
                     mainHandler.post {
@@ -415,12 +452,10 @@ fun CarrierWebLoginDialog(
                         detectedPhone = clean
                     }
                 }
-            }
-
-            @JavascriptInterface
-            fun onH5GatewayTrace(rawTraceOrXk: String) {
+            },
+            onH5GatewayTraceCallback = { rawTraceOrXk ->
                 val trimmed = rawTraceOrXk.trim()
-                if (trimmed.isEmpty() || trimmed.length > 256) return
+                if (trimmed.isEmpty() || trimmed.length > 256) return@CarrierWebJsBridge
                 val extracted = if (trimmed.contains("_/")) {
                     com.iosflow.monitor.network.CredentialPasteParser.extractXkFromTraceOrHeader("", trimmed)
                 } else {
@@ -434,7 +469,7 @@ fun CarrierWebLoginDialog(
                     }
                 }
             }
-        }
+        )
     }
 
     val needsCellularGateway = remember(carrier, currentUrl) {
@@ -444,7 +479,9 @@ fun CarrierWebLoginDialog(
     DisposableEffect(needsCellularGateway) {
         val session = if (needsCellularGateway) {
             CellularNetworkHelper.acquireInteractiveCellularSession(context) { bound ->
-                mainHandler.post { cellularBound = bound }
+                mainHandler.post {
+                    if (!isDisposed) cellularBound = bound
+                }
             }
         } else {
             cellularBound = false
@@ -460,9 +497,14 @@ fun CarrierWebLoginDialog(
             isDisposed = true
             pendingAutoExtractRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingAutoExtractRunnable = null
+            mainHandler.removeCallbacksAndMessages(null)
             webViewRef?.let { wv ->
+                (wv.parent as? ViewGroup)?.removeView(wv)
                 wv.stopLoading()
+                wv.loadUrl("about:blank")
+                wv.webChromeClient = null
                 wv.removeJavascriptInterface("IosFlowBridge")
+                wv.clearHistory()
                 wv.destroy()
             }
             webViewRef = null
@@ -654,7 +696,7 @@ fun CarrierWebLoginDialog(
                                 cookieManager.flush()
                             }
 
-                            addJavascriptInterface(bridge, "IosFlowBridge")
+                            attachCarrierJsBridge(this, bridge)
 
                             webChromeClient = object : WebChromeClient() {
                                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -682,6 +724,10 @@ fun CarrierWebLoginDialog(
                                     favicon: Bitmap?
                                 ) {
                                     if (!url.isNullOrBlank()) currentUrl = url
+                                    if (isCarrierLoginGateUrl(carrier, url)) {
+                                        pendingAutoExtractRunnable?.let { mainHandler.removeCallbacks(it) }
+                                        pendingAutoExtractRunnable = null
+                                    }
                                     canGoBack = view?.canGoBack() == true
                                     if (carrier == Carrier.MOBILE && (cellularBound || isMobileCellularOneTapUrl(url))) {
                                         view?.evaluateJavascript(
@@ -822,6 +868,8 @@ fun CarrierWebLoginDialog(
                                         if (selected) iosBlue.copy(alpha = 0.14f) else pillBg
                                     )
                                     .clickable {
+                                        pendingAutoExtractRunnable?.let { mainHandler.removeCallbacks(it) }
+                                        pendingAutoExtractRunnable = null
                                         currentUrl = item.url
                                         webViewRef?.settings?.userAgentString = resolveCarrierWebLoginUserAgent(carrier, item.url)
                                         webViewRef?.loadUrl(item.url)
@@ -912,6 +960,16 @@ internal fun isReadyForMobileH5GatewayAutoExtract(
         !mergedCookie.contains("jsessionid-cmcc", ignoreCase = true)
 }
 
+internal fun isCarrierLoginGateUrl(carrier: Carrier, activeUrl: String?): Boolean {
+    val lower = activeUrl?.trim()?.lowercase().orEmpty()
+    if (lower.isEmpty()) return false
+    return when (carrier) {
+        Carrier.MOBILE -> lower.contains("login.10086.cn")
+        Carrier.UNICOM -> lower.contains("uac.10010.com")
+        Carrier.TELECOM -> lower.contains("login.189.cn") || lower.contains("/login")
+    }
+}
+
 internal fun hasUsableExtractedCarrierCredential(
     carrier: Carrier,
     activeUrl: String?,
@@ -920,17 +978,39 @@ internal fun hasUsableExtractedCarrierCredential(
 ): Boolean {
     if (capturedExtraJson.isNotBlank()) return true
     if (mergedCookie.isBlank()) return false
-    if (carrier != Carrier.MOBILE) return true
     val lowerUrl = activeUrl?.trim()?.lowercase().orEmpty()
-    val hasH5GatewayAuth = hasNonEmptyCookieValue(mergedCookie, "JSESSIONID") &&
-        hasNonEmptyCookieValue(mergedCookie, "telNum")
-    val hasWebSsoAuth = hasNonEmptyCookieValue(mergedCookie, "cmccssotoken") ||
-        mergedCookie.contains("is_login=true", ignoreCase = true)
-    if (lowerUrl.contains("login.10086.cn")) {
-        return hasWebSsoAuth || hasH5GatewayAuth
+    return when (carrier) {
+        Carrier.MOBILE -> {
+            val hasH5GatewayAuth = hasNonEmptyCookieValue(mergedCookie, "JSESSIONID") &&
+                hasNonEmptyCookieValue(mergedCookie, "telNum")
+            val hasWebSsoAuth = hasNonEmptyCookieValue(mergedCookie, "cmccssotoken") ||
+                mergedCookie.contains("is_login=true", ignoreCase = true)
+            if (lowerUrl.contains("login.10086.cn")) {
+                hasWebSsoAuth || hasH5GatewayAuth
+            } else {
+                hasH5GatewayAuth || hasWebSsoAuth ||
+                    (lowerUrl.contains("shop.10086.cn/i/") && hasNonEmptyCookieValue(mergedCookie, "jsessionid-cmcc"))
+            }
+        }
+        Carrier.UNICOM -> {
+            if (lowerUrl.contains("uac.10010.com")) {
+                hasNonEmptyCookieValue(mergedCookie, "ecs_token") ||
+                    hasNonEmptyCookieValue(mergedCookie, "JUT") ||
+                    hasNonEmptyCookieValue(mergedCookie, "jwt") ||
+                    hasNonEmptyCookieValue(mergedCookie, "loginflag")
+            } else {
+                true
+            }
+        }
+        Carrier.TELECOM -> {
+            if (lowerUrl.contains("login.189.cn")) {
+                hasNonEmptyCookieValue(mergedCookie, "SSON") ||
+                    hasNonEmptyCookieValue(mergedCookie, "COOKIE_LOGIN_USER")
+            } else {
+                true
+            }
+        }
     }
-    return hasH5GatewayAuth || hasWebSsoAuth ||
-        (lowerUrl.contains("shop.10086.cn/i/") && hasNonEmptyCookieValue(mergedCookie, "jsessionid-cmcc"))
 }
 
 internal fun orderedCookieQueryUrls(carrier: Carrier, activeUrl: String?): List<String> {

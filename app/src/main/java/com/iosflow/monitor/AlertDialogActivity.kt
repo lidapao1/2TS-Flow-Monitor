@@ -8,6 +8,8 @@ import android.media.Ringtone
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -96,6 +98,19 @@ class AlertDialogActivity : ComponentActivity() {
     private var isSilencedState by mutableStateOf(false)
     private var ringtone: Ringtone? = null
     private var vibrator: Vibrator? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val autoSilenceRunnable = Runnable {
+        stopAlertEffects()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun cancelAllAlertNotifications() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        nm.cancel(FloatWindowService.ALERT_NOTIFICATION_ID)
+        for (id in 2200..2249) {
+            nm.cancel(id)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -109,12 +124,12 @@ class AlertDialogActivity : ComponentActivity() {
                 onSilence = { stopAlertEffects() },
                 onIgnoreOnce = {
                     stopAlertEffects()
-                    getSystemService(NotificationManager::class.java)?.cancel(FloatWindowService.ALERT_NOTIFICATION_ID)
+                    cancelAllAlertNotifications()
                     finish()
                 },
                 onStopAndReset = {
                     stopAlertEffects()
-                    getSystemService(NotificationManager::class.java)?.cancel(FloatWindowService.ALERT_NOTIFICATION_ID)
+                    cancelAllAlertNotifications()
                     val storage = FlowStorage.getInstance(this)
                     if (storage.isOverlayRunning.value) {
                         FloatWindowService.sendAction(this, FloatWindowService.ACTION_RESET_BASELINE)
@@ -131,17 +146,8 @@ class AlertDialogActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         stopAlertEffects()
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyIntent(intent)
-    }
-
-    override fun onStart() {
-        super.onStart()
-        FlowStorage.getInstance(this).onAppActivityStarted()
-    }
-
-    override fun onStop() {
-        FlowStorage.getInstance(this).onAppActivityStopped()
-        super.onStop()
     }
 
     override fun onDestroy() {
@@ -195,12 +201,14 @@ class AlertDialogActivity : ComponentActivity() {
     }
 
     private fun startAlertEffects(mode: AlertMode) {
+        mainHandler.removeCallbacks(autoSilenceRunnable)
         if (mode == AlertMode.SOUND || mode == AlertMode.SOUND_AND_VIBRATE) {
             startRingtone()
         }
         if (mode == AlertMode.VIBRATE || mode == AlertMode.SOUND_AND_VIBRATE) {
             startVibration()
         }
+        mainHandler.postDelayed(autoSilenceRunnable, AUTO_SILENCE_TIMEOUT_MS)
     }
 
     private fun startRingtone() {
@@ -242,6 +250,7 @@ class AlertDialogActivity : ComponentActivity() {
     }
 
     private fun stopAlertEffects() {
+        mainHandler.removeCallbacks(autoSilenceRunnable)
         isSilencedState = true
         try {
             ringtone?.let {
@@ -556,6 +565,7 @@ class AlertDialogActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val AUTO_SILENCE_TIMEOUT_MS = 45_000L
         const val EXTRA_JUMP_MB = "extra_jump_mb"
         const val EXTRA_THRESHOLD_MB = "extra_threshold_mb"
         const val EXTRA_ALERT_MODE = "extra_alert_mode"

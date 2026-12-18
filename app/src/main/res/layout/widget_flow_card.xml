@@ -23,7 +23,7 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="2TS 免流监控"
+            android:text="@string/widget_default_title"
             android:textColor="#FFFFFF"
             android:textSize="13sp"
             android:textStyle="bold" />
@@ -34,7 +34,7 @@
             android:layout_height="wrap_content"
             android:layout_marginEnd="8dp"
             android:maxLines="1"
-            android:text="--:--"
+            android:text="@string/widget_time_placeholder"
             android:textColor="#9AA7BD"
             android:textSize="11sp" />
 
@@ -48,7 +48,7 @@
             android:paddingTop="3dp"
             android:paddingEnd="8dp"
             android:paddingBottom="3dp"
-            android:text="⇄ 切卡"
+            android:text="@string/widget_switch_card"
             android:textColor="#64D2FF"
             android:textSize="11sp"
             android:textStyle="bold"
@@ -63,7 +63,7 @@
             android:paddingTop="3dp"
             android:paddingEnd="8dp"
             android:paddingBottom="3dp"
-            android:text="↻ 刷新"
+            android:text="@string/widget_refresh"
             android:textColor="#64D2FF"
             android:textSize="11sp"
             android:textStyle="bold" />
@@ -73,6 +73,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
+        android:baselineAligned="false"
         android:orientation="horizontal">
 
         <LinearLayout
@@ -86,9 +87,9 @@
                 android:id="@+id/widget_remain_label"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="通余"
+                android:text="@string/widget_remain_label"
                 android:textColor="#9AA7BD"
-                android:textSize="10.5sp" />
+                android:textSize="11sp" />
 
             <TextView
                 android:id="@+id/widget_remain_val"
@@ -96,7 +97,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
                 android:maxLines="1"
-                android:text="--"
+                android:text="@string/widget_val_placeholder"
                 android:textColor="#87CEFA"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -112,9 +113,9 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="跳点"
+                android:text="@string/widget_jump_label"
                 android:textColor="#9AA7BD"
-                android:textSize="10.5sp" />
+                android:textSize="11sp" />
 
             <TextView
                 android:id="@+id/widget_jump_val"
@@ -122,7 +123,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
                 android:maxLines="1"
-                android:text="0.00M"
+                android:text="@string/widget_zero_mb"
                 android:textColor="#30D158"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -138,9 +139,9 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="本免"
+                android:text="@string/widget_free_label"
                 android:textColor="#9AA7BD"
-                android:textSize="10.5sp" />
+                android:textSize="11sp" />
 
             <TextView
                 android:id="@+id/widget_free_val"
@@ -148,7 +149,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
                 android:maxLines="1"
-                android:text="0.00M"
+                android:text="@string/widget_zero_mb"
                 android:textColor="#30D158"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -164,9 +165,9 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="余额"
+                android:text="@string/widget_balance_label"
                 android:textColor="#9AA7BD"
-                android:textSize="10.5sp" />
+                android:textSize="11sp" />
 
             <TextView
                 android:id="@+id/widget_balance_val"
@@ -174,7 +175,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
                 android:maxLines="1"
-                android:text="-"
+                android:text="@string/widget_dash"
                 android:textColor="#FFFFFF"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -188,7 +189,7 @@
         android:layout_marginTop="6dp"
         android:ellipsize="end"
         android:maxLines="1"
-        android:text="2TS 实时防跳守护中"
+        android:text="@string/widget_footer_guarding"
         android:textColor="#9AA7BD"
-        android:textSize="10.5sp" />
+        android:textSize="11sp" />
 </LinearLayout>

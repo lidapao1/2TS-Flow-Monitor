@@ -3,6 +3,7 @@ package com.iosflow.monitor.ui.theme
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.ui.graphics.Color
 import com.iosflow.monitor.data.FlowStorage
 import com.iosflow.monitor.model.MonitorSettings
@@ -178,6 +179,16 @@ object ThemePackCatalog {
 }
 
 object ThemeBitmapLoader {
+    private val stickerCache = object : LruCache<String, Bitmap>(6) {}
+
+    fun getCachedStickerBitmap(settings: MonitorSettings, bgRevision: Int, maxDimPx: Int = 192): Bitmap? {
+        if (!settings.mascotStickerEnabled) return null
+        val key = stickerCacheKey(settings, bgRevision, maxDimPx)
+        return stickerCache.get(key)?.takeIf { !it.isRecycled }
+    }
+
+    private fun stickerCacheKey(settings: MonitorSettings, bgRevision: Int, maxDimPx: Int): String =
+        "${settings.themePackId}|${settings.activeBgSource}|${settings.customStickerUsed}|$maxDimPx|$bgRevision"
 
     fun loadActiveBackgroundBitmap(
         context: Context,
@@ -228,8 +239,12 @@ object ThemeBitmapLoader {
     ): Bitmap? {
         if (!settings.mascotStickerEnabled) return null
         val storage = FlowStorage.getInstance(context)
+        val cacheKey = stickerCacheKey(settings, storage.themeBgRevision.value, maxDimPx)
+        stickerCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return it }
         if (settings.customStickerUsed && storage.hasCustomSticker()) {
-            return decodeSampledFromFile(storage.customStickerFile(), maxDimPx)
+            return decodeSampledFromFile(storage.customStickerFile(), maxDimPx)?.also {
+                stickerCache.put(cacheKey, it)
+            }
         }
         val pack = ThemePackCatalog.findById(settings.themePackId)
         val packAsset = pack.assetPath
@@ -250,13 +265,17 @@ object ThemeBitmapLoader {
             base.recycle()
         }
         val target = maxDimPx.coerceIn(64, 320)
-        if (cropped.width <= target && cropped.height <= target) return cropped
+        if (cropped.width <= target && cropped.height <= target) {
+            stickerCache.put(cacheKey, cropped)
+            return cropped
+        }
         val scaled = runCatching {
             Bitmap.createScaledBitmap(cropped, target, target, true)
-        }.getOrNull() ?: return cropped
+        }.getOrNull() ?: return cropped.also { stickerCache.put(cacheKey, it) }
         if (scaled !== cropped) {
             cropped.recycle()
         }
+        stickerCache.put(cacheKey, scaled)
         return scaled
     }
 

@@ -187,11 +187,13 @@ object OverlayTemplateEngine {
     )
 
     private val SUB_PKG_PATTERNS = listOf(
-        Regex("""\[ty\.([^.\]]+)\.(use|rem)\]""", RegexOption.IGNORE_CASE),
-        Regex("""\[ty\.(use|rem)\]""", RegexOption.IGNORE_CASE),
-        Regex("""\[(包余|包):([^\]]+)\]""")
+        Regex("""^\[ty\.([^.\]]+)\.(use|rem)\]$""", RegexOption.IGNORE_CASE),
+        Regex("""^\[ty\.(use|rem)\]$""", RegexOption.IGNORE_CASE),
+        Regex("""^\[(包余|包):([^\]]+)\]$""")
     )
-    private val NUMERIC_FEE_POLICY_PATTERN = Regex("""\[(\d{4,10})(U)?\]""")
+    private val NUMERIC_FEE_POLICY_PATTERN = Regex("""^\[(\d{4,10})(U)?\]$""")
+    private val SINGLE_PASS_TOKEN_REGEX = Regex("""\[[^\[\]\r\n]+\]|\{[a-zA-Z]+\}""")
+    private val TRAILING_COLOR_TAG_REGEX = Regex("""^\(#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?\)""")
 
     private val DIVIDER_LINE_REGEX = Regex("""^[—─\-_=*·•\s]{4,}$""")
     private val LITERAL_NEWLINE_REGEX = Regex("""\\n""")
@@ -278,6 +280,8 @@ object OverlayTemplateEngine {
         val jumpStr = if (snap != null) FlowCalculator.formatCompactMb(jumpMb) else "0.00M"
         val freeDeltaStr = if (snap != null) FlowCalculator.formatCompactMb(totalFreeDeltaMb) else "0.00M"
         val stepJumpStr = if (snap != null) FlowCalculator.formatCompactMb(stepJumpMb) else "0.00M"
+        val stepFreeMb = (diff?.freeDeltaFromPreviousMb ?: 0.0).coerceAtLeast(0.0)
+        val stepFreeStr = if (snap != null) FlowCalculator.formatCompactMb(stepFreeMb) else "0.00M"
         val directDeltaStr = if (snap != null) FlowCalculator.formatCompactMb(directDeltaMb) else "0.00M"
         val pubDeltaStr = if (snap != null) FlowCalculator.formatCompactMb(pubDeltaMb) else "0.00M"
         val directMonthStr = if (snap != null) FlowCalculator.formatCompactMb(monthDirectMb) else "--"
@@ -401,7 +405,7 @@ object OverlayTemplateEngine {
             "[智能跳点]" to smartJumpTag,
             "[本免]" to freeDeltaStr,
             "[单跳]" to stepJumpStr,
-            "[单免]" to directDeltaStr,
+            "[单免]" to stepFreeStr,
             "[定向]" to directMonthStr,
             "[公免]" to pubMonthStr,
             "[套餐]" to safePlan,
@@ -419,49 +423,68 @@ object OverlayTemplateEngine {
             "[日均]" to dailyAllowanceStr
         )
 
-        var out = normalized
-        for ((k, v) in tokenMap) {
-            if (out.contains(k, ignoreCase = false)) {
-                out = out.replace(k, v)
+        return SINGLE_PASS_TOKEN_REGEX.replace(normalized) { match ->
+            val token = match.value
+            val nextIdx = match.range.last + 1
+            if (token.startsWith('[') &&
+                nextIdx < normalized.length &&
+                normalized[nextIdx] == '(' &&
+                TRAILING_COLOR_TAG_REGEX.containsMatchIn(normalized.substring(nextIdx))
+            ) {
+                // `[label](#RRGGBB)` is an inline foreground color span on literal text `label`
+                // (colored variables always use `[[var]](#RRGGBB)`). Leave untouched for style parser.
+                return@replace token
             }
-        }
 
-        // Dynamic sub-package queries: [ty.<key>.use], [ty.<key>.rem], [ty.use], [ty.rem], [包:<key>], [包余:<key>]
-        out = SUB_PKG_PATTERNS[0].replace(out) { m ->
-            val key = m.groupValues[1].trim()
-            val wantRem = m.groupValues[2].equals("rem", ignoreCase = true)
-            resolveSubPackageValue(snap, key, wantRem, directMonthStr)
-        }
-        out = SUB_PKG_PATTERNS[1].replace(out) { m ->
-            val wantRem = m.groupValues[1].equals("rem", ignoreCase = true)
-            if (snap == null) "--" else if (wantRem) FlowCalculator.formatCompactMb(snap.directRemainMb) else directMonthStr
-        }
-        out = SUB_PKG_PATTERNS[2].replace(out) { m ->
-            val wantRem = m.groupValues[1] == "包余"
-            val key = m.groupValues[2].trim()
-            resolveSubPackageValue(snap, key, wantRem, if (wantRem) domRemainStr else directMonthStr)
-        }
-        out = NUMERIC_FEE_POLICY_PATTERN.replace(out) { m ->
-            val digits = m.groupValues[1]
-            val isDelta = m.groupValues[2] == "U"
-            when {
-                digits == "00000" && isDelta -> freeDeltaStr
-                digits == "00000" -> monthFreeStr
-                isDelta -> freeDeltaStr
-                else -> {
-                    val matched = snap?.items?.filter { it.title.contains(digits, ignoreCase = true) }.orEmpty()
-                    if (matched.isNotEmpty()) {
-                        FlowCalculator.formatCompactMb(matched.sumOf { it.usedMb })
-                    } else if (digits == "10061" && snap != null) {
-                        directMonthStr
-                    } else {
-                        resolveSubPackageValue(snap, digits, wantRemain = false, fallbackStr = directMonthStr)
+            tokenMap[token]?.let { return@replace it }
+
+            SUB_PKG_PATTERNS[0].matchEntire(token)?.let { m ->
+                val key = m.groupValues[1].trim()
+                val wantRem = m.groupValues[2].equals("rem", ignoreCase = true)
+                return@replace resolveSubPackageValue(snap, key, wantRem, directMonthStr)
+            }
+            SUB_PKG_PATTERNS[1].matchEntire(token)?.let { m ->
+                val wantRem = m.groupValues[1].equals("rem", ignoreCase = true)
+                return@replace if (snap == null) {
+                    "--"
+                } else if (wantRem) {
+                    FlowCalculator.formatCompactMb(snap.directRemainMb)
+                } else {
+                    directMonthStr
+                }
+            }
+            SUB_PKG_PATTERNS[2].matchEntire(token)?.let { m ->
+                val wantRem = m.groupValues[1] == "包余"
+                val key = m.groupValues[2].trim()
+                return@replace resolveSubPackageValue(
+                    snap,
+                    key,
+                    wantRem,
+                    if (wantRem) domRemainStr else directMonthStr
+                )
+            }
+            NUMERIC_FEE_POLICY_PATTERN.matchEntire(token)?.let { m ->
+                val digits = m.groupValues[1]
+                val isDelta = m.groupValues[2] == "U"
+                return@replace when {
+                    digits == "00000" && isDelta -> freeDeltaStr
+                    digits == "00000" -> monthFreeStr
+                    isDelta -> freeDeltaStr
+                    else -> {
+                        val matched = snap?.items?.filter { it.title.contains(digits, ignoreCase = true) }.orEmpty()
+                        if (matched.isNotEmpty()) {
+                            FlowCalculator.formatCompactMb(matched.sumOf { it.usedMb })
+                        } else if (digits == "10061" && snap != null) {
+                            directMonthStr
+                        } else {
+                            resolveSubPackageValue(snap, digits, wantRemain = false, fallbackStr = directMonthStr)
+                        }
                     }
                 }
             }
-        }
 
-        return out
+            token
+        }
     }
 
     private fun resolveSubPackageValue(

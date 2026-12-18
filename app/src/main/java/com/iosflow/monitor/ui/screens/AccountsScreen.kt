@@ -55,6 +55,7 @@ import com.iosflow.monitor.model.AccountKeepAliveStats
 import com.iosflow.monitor.model.Carrier
 import com.iosflow.monitor.model.CarrierAccount
 import com.iosflow.monitor.model.FlowSnapshot
+import com.iosflow.monitor.model.MonitorSettings
 import com.iosflow.monitor.network.KeepAliveCookieInspector
 import com.iosflow.monitor.network.RedactedLogFormatter
 import com.iosflow.monitor.network.SessionHealthAnalyzer
@@ -83,6 +84,7 @@ fun AccountsScreen(
     baselineByAccount: Map<String, FlowSnapshot> = emptyMap(),
     keepAliveStatsByAccount: Map<String, AccountKeepAliveStats> = emptyMap(),
     lastErrorByAccount: Map<String, String> = emptyMap(),
+    settings: MonitorSettings = MonitorSettings(),
     isBatteryOptIgnored: Boolean = true,
     isRefreshingAll: Boolean = false,
     onRequestBatteryOptimization: () -> Unit = {},
@@ -235,6 +237,7 @@ fun AccountsScreen(
                     latestByAccount = latestByAccount,
                     baselineByAccount = baselineByAccount,
                     lastErrorByAccount = lastErrorByAccount,
+                    settings = settings,
                     isRefreshingAll = isRefreshingAll,
                     onRefreshAllAccounts = onRefreshAllAccounts
                 )
@@ -307,6 +310,7 @@ fun AccountsScreen(
                     baselineSnapshot = baselineByAccount[account.id],
                     keepAliveStats = keepAliveStatsByAccount[account.id],
                     lastAccountError = lastErrorByAccount[account.id],
+                    settings = settings,
                     onSelect = { onSelectAccount(account.id) },
                     onTest = { onTestAccount(account) },
                     onKeepAlive = { onKeepAliveAccount(account) },
@@ -342,6 +346,7 @@ private fun AccountCardItem(
     baselineSnapshot: FlowSnapshot?,
     keepAliveStats: AccountKeepAliveStats?,
     lastAccountError: String? = null,
+    settings: MonitorSettings = MonitorSettings(),
     onSelect: () -> Unit,
     onTest: () -> Unit,
     onKeepAlive: () -> Unit,
@@ -463,7 +468,12 @@ private fun AccountCardItem(
                                 val anchorEnd = maxOf(keepAliveStats.lastSuccessMillis, keepAliveStats.lastHeartbeatMillis)
                                     .takeIf { it > 0L } ?: System.currentTimeMillis()
                                 val uptime = KeepAliveCookieInspector.formatUptime((anchorEnd - keepAliveStats.sessionStartMillis).coerceAtLeast(0L))
-                                append("连续在线 $uptime · 续期 ${keepAliveStats.ssoRenewCount}次 · 心跳 ${keepAliveStats.bgHeartbeatCount}次")
+                                val activityMetric = if (keepAliveStats.bgHeartbeatCount > 0) {
+                                    "心跳 ${keepAliveStats.bgHeartbeatCount}次"
+                                } else {
+                                    "查询 ${keepAliveStats.consecutiveSuccessCount}次"
+                                }
+                                append("连续在线 $uptime · 续期 ${keepAliveStats.ssoRenewCount}次 · $activityMetric")
                                 if (keepAliveStats.lastChannel.isNotBlank()) {
                                     append(" · ${RedactedLogFormatter.redact(keepAliveStats.lastChannel)}")
                                 }
@@ -517,9 +527,27 @@ private fun AccountCardItem(
                     }
                     if (latestSnapshot != null) {
                         Spacer(modifier = Modifier.height(5.dp))
-                        val jumpMb = (FlowCalculator.computeDiff(baselineSnapshot, baselineSnapshot, latestSnapshot)?.jumpFromBaselineMb ?: 0.0)
-                            .coerceAtLeast(0.0)
-                        val quotaDisplay = FlowCalculator.resolvePrimaryQuotaDisplay(latestSnapshot)
+                        val jumpMb = remember(
+                            baselineSnapshot,
+                            latestSnapshot,
+                            settings.unlimitedCountAsFree,
+                            settings.provinceCountAsFree,
+                            settings.includePublicFreeInDelta
+                        ) {
+                            (
+                                FlowCalculator.computeDiff(
+                                    baseline = baselineSnapshot,
+                                    previous = baselineSnapshot,
+                                    current = latestSnapshot,
+                                    unlimitedCountAsFree = settings.unlimitedCountAsFree,
+                                    provinceCountAsFree = settings.provinceCountAsFree,
+                                    includePublicFreeInDelta = settings.includePublicFreeInDelta
+                                )?.jumpFromBaselineMb ?: 0.0
+                            ).coerceAtLeast(0.0)
+                        }
+                        val quotaDisplay = remember(latestSnapshot) {
+                            FlowCalculator.resolvePrimaryQuotaDisplay(latestSnapshot)
+                        }
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -541,7 +569,8 @@ private fun AccountCardItem(
                                 fg = if (jumpMb <= 0.01) colors.accentGreen else colors.accentOrange,
                                 bg = (if (jumpMb <= 0.01) colors.accentGreen else colors.accentOrange).copy(alpha = 0.12f)
                             )
-                            val monthFreeMb = (latestSnapshot.directUsedMb + latestSnapshot.publicFreeUsedMb).coerceAtLeast(0.0)
+                            val publicPart = if (settings.includePublicFreeInDelta) latestSnapshot.publicFreeUsedMb else 0.0
+                            val monthFreeMb = (latestSnapshot.directUsedMb + publicPart).coerceAtLeast(0.0)
                             if (monthFreeMb > 0.01) {
                                 AccountMetricChip(
                                     text = "月免 ${FlowCalculator.formatCompactMb(monthFreeMb)}",
@@ -684,6 +713,7 @@ private fun MultiAccountSummaryCard(
     latestByAccount: Map<String, FlowSnapshot>,
     baselineByAccount: Map<String, FlowSnapshot>,
     lastErrorByAccount: Map<String, String> = emptyMap(),
+    settings: MonitorSettings = MonitorSettings(),
     isRefreshingAll: Boolean,
     onRefreshAllAccounts: () -> Unit
 ) {
@@ -702,33 +732,49 @@ private fun MultiAccountSummaryCard(
     val errorCardCount = remember(accounts, lastErrorByAccount) {
         accounts.count { !lastErrorByAccount[it.id].isNullOrBlank() }
     }
-    var balanceSum = 0.0
-    var balanceCount = 0
-    var totalRemainMb = 0.0
-    var totalJumpMb = 0.0
-    var totalMonthFreeMb = 0.0
+    val (totalBalanceLabel, totalRemainLabel, totalJumpMb, totalMonthFreeMb) = remember(
+        accounts,
+        latestByAccount,
+        baselineByAccount,
+        settings.unlimitedCountAsFree,
+        settings.provinceCountAsFree,
+        settings.includePublicFreeInDelta
+    ) {
+        var balanceSum = 0.0
+        var balanceCount = 0
+        var jumpSum = 0.0
+        var monthFreeSum = 0.0
+        val snaps = ArrayList<FlowSnapshot>(accounts.size)
 
-    for (acc in accounts) {
-        val snap = latestByAccount[acc.id] ?: continue
-        FlowCalculator.parseYuanAmount(snap.balanceText)?.let {
-            balanceSum += it
-            balanceCount++
+        for (acc in accounts) {
+            val snap = latestByAccount[acc.id] ?: continue
+            snaps += snap
+            FlowCalculator.parseYuanAmount(snap.balanceText)?.let {
+                balanceSum += it
+                balanceCount++
+            }
+            val publicFree = if (settings.includePublicFreeInDelta) snap.publicFreeUsedMb else 0.0
+            monthFreeSum += (snap.directUsedMb + publicFree).coerceAtLeast(0.0)
+            val base = baselineByAccount[acc.id]
+            val diff = FlowCalculator.computeDiff(
+                baseline = base,
+                previous = base,
+                current = snap,
+                unlimitedCountAsFree = settings.unlimitedCountAsFree,
+                provinceCountAsFree = settings.provinceCountAsFree,
+                includePublicFreeInDelta = settings.includePublicFreeInDelta
+            )
+            jumpSum += (diff?.jumpFromBaselineMb ?: 0.0).coerceAtLeast(0.0)
         }
-        totalRemainMb += snap.domesticRemainMb.coerceAtLeast(0.0)
-        totalMonthFreeMb += (snap.directUsedMb + snap.publicFreeUsedMb).coerceAtLeast(0.0)
-        val base = baselineByAccount[acc.id]
-        val diff = FlowCalculator.computeDiff(base, base, snap)
-        totalJumpMb += (diff?.jumpFromBaselineMb ?: 0.0).coerceAtLeast(0.0)
-    }
 
-    val totalBalanceLabel = if (balanceCount > 0) {
-        String.format(Locale.US, "%.2f元", balanceSum)
-    } else {
-        "-"
+        val balLabel = if (balanceCount > 0) {
+            String.format(Locale.US, "%.2f元", balanceSum)
+        } else {
+            "-"
+        }
+        val remLabel = FlowCalculator.formatAggregateDomesticRemainText(snaps)
+        MultiCardAggregates(balLabel, remLabel, jumpSum, monthFreeSum)
     }
-    val totalRemainLabel = FlowCalculator.formatAggregateDomesticRemainText(
-        accounts.mapNotNull { latestByAccount[it.id] }
-    )
 
     LiquidGlassCard(cornerRadius = 16.dp, strong = false) {
         Column(
@@ -773,7 +819,10 @@ private fun MultiAccountSummaryCard(
                                     val text = FlowCalculator.buildMultiAccountShareSummary(
                                         accounts = accounts,
                                         latestByAccount = latestByAccount,
-                                        baselineByAccount = baselineByAccount
+                                        baselineByAccount = baselineByAccount,
+                                        unlimitedCountAsFree = settings.unlimitedCountAsFree,
+                                        provinceCountAsFree = settings.provinceCountAsFree,
+                                        includePublicFreeInDelta = settings.includePublicFreeInDelta
                                     )
                                     clipboard.setText(AnnotatedString(text))
                                     copiedSummary = true
@@ -853,6 +902,13 @@ private fun MultiAccountSummaryCard(
         }
     }
 }
+
+private data class MultiCardAggregates(
+    val balanceLabel: String,
+    val remainLabel: String,
+    val jumpMb: Double,
+    val monthFreeMb: Double
+)
 
 @Composable
 private fun AggregateStatCol(

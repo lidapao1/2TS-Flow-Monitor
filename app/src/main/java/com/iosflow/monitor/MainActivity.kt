@@ -193,15 +193,10 @@ class MainActivity : ComponentActivity() {
             val hasOverlayPermission by viewModel.hasOverlayPermission.collectAsStateWithLifecycle()
             val isRootAvailable by viewModel.isRootAvailable.collectAsStateWithLifecycle()
             val isBatteryOptIgnored by viewModel.isBatteryOptIgnored.collectAsStateWithLifecycle()
-            val diagnosticLog by viewModel.diagnosticLog.collectAsStateWithLifecycle()
-            val historyByAccount by viewModel.historyByAccount.collectAsStateWithLifecycle()
-            val dailyStatsByAccount by viewModel.dailyStatsByAccount.collectAsStateWithLifecycle()
+            val canUseFullScreenIntent by viewModel.canUseFullScreenIntent.collectAsStateWithLifecycle()
             val pollCountByAccount by viewModel.pollCountByAccount.collectAsStateWithLifecycle()
-            val speedHistory by viewModel.speedHistory.collectAsStateWithLifecycle()
             val keepAliveStatsByAccount by viewModel.keepAliveStatsByAccount.collectAsStateWithLifecycle()
             val categoryOverrides by viewModel.categoryOverrides.collectAsStateWithLifecycle()
-            val requestCacheLogs by viewModel.requestCacheLogs.collectAsStateWithLifecycle()
-            val errorCacheLogs by viewModel.errorCacheLogs.collectAsStateWithLifecycle()
             val themeBgRevision by viewModel.themeBgRevision.collectAsStateWithLifecycle()
             val isRefreshingAll by viewModel.isRefreshingAll.collectAsStateWithLifecycle()
             val toastMsg by viewModel.toastMessage.collectAsStateWithLifecycle()
@@ -231,6 +226,7 @@ class MainActivity : ComponentActivity() {
             var prefilledPhone by remember { mutableStateOf<String?>(null) }
             var showSpeedTest by remember { mutableStateOf(false) }
             var pendingVerifySpoofHost by remember { mutableStateOf<String?>(null) }
+            var speedTestReturnOrigin by remember { mutableStateOf<String?>(null) }
             var showHostProbe by remember { mutableStateOf(false) }
             var showFlowHistory by remember { mutableStateOf(false) }
             var showFreeFlowClaim by remember { mutableStateOf(false) }
@@ -298,9 +294,6 @@ class MainActivity : ComponentActivity() {
             val baseDensity = LocalDensity.current
             val effectiveDensity = baseDensity.density * (settings.appDensityScalePermille / 1000f).coerceIn(0.85f, 1.12f)
             val effectiveFontScale = baseDensity.fontScale * (settings.appFontScalePermille / 1000f).coerceIn(0.80f, 1.35f)
-            val hasCustomWallpaper = remember(themeBgRevision) {
-                com.iosflow.monitor.data.FlowStorage.getInstance(this@MainActivity).hasCustomWallpaper()
-            }
             var mascotStickerBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
 
             LaunchedEffect(
@@ -355,6 +348,11 @@ class MainActivity : ComponentActivity() {
                                     val target = activeAccount
                                     if (target == null) {
                                         selectedTab = 1
+                                    } else if (target.authMode == com.iosflow.monitor.model.AuthMode.WEB_COOKIE) {
+                                        quickReloginTarget = target
+                                        webLoginInitialPhone = target.phone
+                                        webLoginUrlKey = ""
+                                        webLoginCarrier = target.carrier
                                     } else {
                                         editingAccount = target
                                         prefilledCookie = null
@@ -378,13 +376,9 @@ class MainActivity : ComponentActivity() {
                                 themePackId = settings.themePackId,
                                 accentPreset = settings.accentPreset,
                                 mascotStickerBitmap = mascotStickerBitmap,
-                                onCycleAccent = {
-                                    viewModel.updateSettings { cur ->
-                                        cur.copy(accentPreset = (cur.accentPreset + 1) % 8)
-                                    }
-                                },
                                 onOpenThemeGallery = { showAppearanceSettings = true },
                                 onOpenSpeedTest = {
+                                    speedTestReturnOrigin = null
                                     pendingVerifySpoofHost = null
                                     showSpeedTest = true
                                 },
@@ -409,6 +403,7 @@ class MainActivity : ComponentActivity() {
                                 baselineByAccount = baselineByAccount,
                                 keepAliveStatsByAccount = keepAliveStatsByAccount,
                                 lastErrorByAccount = lastErrorByAccount,
+                                settings = settings,
                                 isBatteryOptIgnored = isBatteryOptIgnored,
                                 isRefreshingAll = isRefreshingAll,
                                 onRequestBatteryOptimization = { openBatteryOptimizationSettings() },
@@ -429,9 +424,8 @@ class MainActivity : ComponentActivity() {
                                     showEditor = true
                                 },
                                 onDeleteAccount = { viewModel.deleteAccount(it) },
-                                onTestAccount = {
-                                    viewModel.testAccount(it)
-                                    selectedTab = 0
+                                onTestAccount = { acc ->
+                                    viewModel.refreshSingleAccount(acc)
                                 },
                                 onKeepAliveAccount = { viewModel.keepAliveAccount(it) }
                             )
@@ -579,6 +573,7 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showSpeedTest) {
+                        val speedHistory by viewModel.speedHistory.collectAsStateWithLifecycle()
                         SpeedTestSheet(
                             activeAccount = activeAccount,
                             latestSnapshot = latestSnapshot,
@@ -589,8 +584,14 @@ class MainActivity : ComponentActivity() {
                             onRecordSpeedTest = { viewModel.recordSpeedTest(it) },
                             onClearSpeedHistory = { viewModel.clearSpeedHistory() },
                             onDismiss = {
+                                val origin = speedTestReturnOrigin
+                                speedTestReturnOrigin = null
                                 pendingVerifySpoofHost = null
                                 showSpeedTest = false
+                                when (origin) {
+                                    "host_probe" -> showHostProbe = true
+                                    "free_claim" -> showFreeFlowClaim = true
+                                }
                             }
                         )
                     }
@@ -600,6 +601,7 @@ class MainActivity : ComponentActivity() {
                             activeCarrier = activeAccount?.carrier,
                             onLaunchSpeedVerify = { host ->
                                 showHostProbe = false
+                                speedTestReturnOrigin = "host_probe"
                                 pendingVerifySpoofHost = host
                                 showSpeedTest = true
                             },
@@ -610,8 +612,11 @@ class MainActivity : ComponentActivity() {
                     if (showFreeFlowClaim) {
                         FreeFlowClaimSheet(
                             activeCarrier = activeAccount?.carrier ?: Carrier.MOBILE,
+                            activeAccountId = activeAccountId,
+                            accounts = accounts,
                             onLaunchSpeedVerify = { host ->
                                 showFreeFlowClaim = false
+                                speedTestReturnOrigin = "free_claim"
                                 pendingVerifySpoofHost = host
                                 showSpeedTest = true
                             },
@@ -620,6 +625,8 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showFlowHistory) {
+                        val historyByAccount by viewModel.historyByAccount.collectAsStateWithLifecycle()
+                        val dailyStatsByAccount by viewModel.dailyStatsByAccount.collectAsStateWithLifecycle()
                         val acc = activeAccount
                         val list = if (acc != null) historyByAccount[acc.id].orEmpty() else emptyList()
                         val dailyList = if (acc != null) dailyStatsByAccount[acc.id].orEmpty() else emptyList()
@@ -669,6 +676,9 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showCacheViewer) {
+                        val requestCacheLogs by viewModel.requestCacheLogs.collectAsStateWithLifecycle()
+                        val errorCacheLogs by viewModel.errorCacheLogs.collectAsStateWithLifecycle()
+                        val diagnosticLog by viewModel.diagnosticLog.collectAsStateWithLifecycle()
                         CacheLogViewerSheet(
                             settings = settings,
                             latestSnapshot = latestSnapshot,
@@ -698,6 +708,8 @@ class MainActivity : ComponentActivity() {
                         AlertAndNotificationSheet(
                             settings = settings,
                             isRootAvailable = isRootAvailable,
+                            canUseFullScreenIntent = canUseFullScreenIntent,
+                            onRequestFullScreenIntentPermission = { openFullScreenIntentSettings() },
                             onUpdateSettings = { viewModel.updateSettings(it) },
                             onTestRoot = { viewModel.testRoot() },
                             onTestAlertPreview = ::launchAlertPreview,
@@ -708,7 +720,6 @@ class MainActivity : ComponentActivity() {
                     if (showAppearanceSettings) {
                         AppearanceSettingsSheet(
                             settings = settings,
-                            hasCustomWallpaper = hasCustomWallpaper,
                             onUpdateSettings = { viewModel.updateSettings(it) },
                             onPickWallpaper = { pickGalleryImagesLauncher.launch("image/*") },
                             onClearWallpaper = { viewModel.clearCustomWallpaper() },
@@ -739,11 +750,15 @@ class MainActivity : ComponentActivity() {
                             settings = settings,
                             accounts = accounts,
                             activeCarrier = activeAccount?.carrier ?: Carrier.UNICOM,
+                            activeAccountId = activeAccountId,
                             onUpdateSettings = { viewModel.updateSettings(it) },
                             onOpenUnicomOnlineRecords = {
-                                val unicomAcc = accounts.firstOrNull { it.carrier == Carrier.UNICOM }
+                                val unicomAcc = activeAccount?.takeIf { it.carrier == Carrier.UNICOM }
+                                    ?: accounts.firstOrNull { it.carrier == Carrier.UNICOM }
                                 if (unicomAcc != null) {
-                                    viewModel.selectAccount(unicomAcc.id)
+                                    if (unicomAcc.id != activeAccountId) {
+                                        viewModel.selectAccount(unicomAcc.id)
+                                    }
                                     showOnlineRecords = true
                                 } else {
                                     Toast.makeText(this@MainActivity, "请先添加联通账号后再查上网记录", Toast.LENGTH_SHORT).show()
@@ -824,6 +839,24 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) {
             runCatching {
                 overlaySettingsLauncher.launch(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+            }
+        }
+    }
+
+    private fun openFullScreenIntentSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                Uri.parse("package:$packageName")
+            )
+            runCatching { startActivity(intent) }.onFailure {
+                runCatching {
+                    startActivity(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        }
+                    )
+                }
             }
         }
     }

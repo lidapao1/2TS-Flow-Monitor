@@ -4,6 +4,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.nio.charset.Charset
+import java.time.Year
 import java.util.concurrent.TimeUnit
 
 data class ExitIpInfo(
@@ -97,7 +98,8 @@ object ExitIpResolver {
     }
 
     private fun queryIp138(): ExitIpInfo? {
-        for (url in listOf("https://2026.ip138.com/", "https://2025.ip138.com/")) {
+        val curYear = Year.now().value
+        for (url in listOf("https://${curYear}.ip138.com/", "https://${curYear - 1}.ip138.com/")) {
             val hit = runCatching {
                 val req = Request.Builder()
                     .url(url)

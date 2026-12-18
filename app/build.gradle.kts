@@ -14,8 +14,8 @@ android {
         applicationId = "com.iosflow.monitor"
         minSdk = 26
         targetSdk = 35
-        versionCode = 499
-        versionName = "2.66.1"
+        versionCode = 500
+        versionName = "2.67.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -24,6 +24,10 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+
+    lint {
+        disable += "GradleDependency"
     }
 
     val keystorePropsFile = rootProject.file("keystore.properties")

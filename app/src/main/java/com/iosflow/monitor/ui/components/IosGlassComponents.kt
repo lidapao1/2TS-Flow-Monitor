@@ -67,14 +67,16 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.iosflow.monitor.ui.theme.LocalLiquidColors
 import com.iosflow.monitor.ui.theme.rememberAdaptiveNavInset
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
 
@@ -90,10 +92,14 @@ fun formatFlowSize(mb: Double): String {
     }
 }
 
+private val CLOCK_TIME_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
+
 fun formatTimeClock(millis: Long): String {
     if (millis <= 0L) return "--:--:--"
-    val formatter = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
-    return formatter.format(Date(millis))
+    return Instant.ofEpochMilli(millis)
+        .atZone(ZoneId.systemDefault())
+        .format(CLOCK_TIME_FORMATTER)
 }
 
 @Composable
@@ -204,8 +210,11 @@ fun LiquidFloatingTabBar(
         )
     }
     val shape = CircleShape
-    val capsuleFill = colors.glassSurfaceStrong
-    val selectedPillFill = if (colors.isDark) Color(0x2B0A84FF) else Color(0x16007AFF)
+    // Keep floating dock legible above scrolling text even when card glass alpha is dialed down to 35%
+    val capsuleFill = colors.glassSurfaceStrong.copy(
+        alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.88f)
+    )
+    val selectedPillFill = colors.accentBlue.copy(alpha = if (colors.isDark) 0.20f else 0.12f)
     val unselectedTint = Color(0xFF8E8E93)
 
     val navBottom = rememberAdaptiveNavInset()
@@ -259,7 +268,7 @@ fun LiquidFloatingTabBar(
 
             Box(
                 modifier = Modifier
-                    .offset(x = indicatorOffset)
+                    .offset { IntOffset(indicatorOffset.roundToPx(), 0) }
                     .width(itemWidth)
                     .fillMaxHeight()
                     .clip(CircleShape)
@@ -320,11 +329,17 @@ fun IosSegmentedControl(
     val safeIndex = selectedIndex.coerceIn(0, items.lastIndex)
     val trackShape = RoundedCornerShape(9.dp)
     val pillShape = RoundedCornerShape(7.dp)
+    val maxLabelLength = remember(items) { items.maxOfOrNull { it.length } ?: 0 }
+    val labelFontSize = when {
+        items.size >= 5 || (items.size >= 4 && maxLabelLength >= 5) -> 11.sp
+        items.size >= 4 || (items.size == 3 && maxLabelLength >= 6) -> 12.sp
+        else -> 13.sp
+    }
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .height(34.dp)
+            .heightIn(min = 34.dp)
             .clip(trackShape)
             .background(colors.pillTrack, trackShape)
             .padding(2.dp)
@@ -341,9 +356,9 @@ fun IosSegmentedControl(
 
         Box(
             modifier = Modifier
-                .offset(x = pillOffset)
+                .offset { IntOffset(pillOffset.roundToPx(), 0) }
                 .width(segmentWidth)
-                .fillMaxHeight()
+                .matchParentSize()
                 .let { m ->
                     if (!colors.isDark) {
                         m.shadow(
@@ -360,26 +375,29 @@ fun IosSegmentedControl(
                 .background(colors.pillSelected, pillShape)
         )
 
-        Row(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             items.forEachIndexed { index, label ->
                 val selected = index == safeIndex
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxHeight()
+                        .heightIn(min = 30.dp)
                         .clip(pillShape)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                             onClick = { onSelect(index) }
                         )
-                        .padding(horizontal = 4.dp),
+                        .padding(horizontal = 4.dp, vertical = 5.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = label,
                         color = if (selected) colors.textPrimary else colors.textSecondary,
-                        fontSize = if (items.size >= 4) 12.sp else 13.sp,
+                        fontSize = labelFontSize,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -429,7 +447,7 @@ fun IosSwitch(
     ) {
         Box(
             modifier = Modifier
-                .offset(x = thumbOffset)
+                .offset { IntOffset(thumbOffset.roundToPx(), 0) }
                 .size(27.dp)
                 .shadow(
                     elevation = 2.dp,
@@ -445,9 +463,9 @@ fun IosSwitch(
 
 @Composable
 fun IosGroupedSection(
+    modifier: Modifier = Modifier,
     title: String? = null,
     footer: String? = null,
-    modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val colors = LocalLiquidColors.current
@@ -598,11 +616,11 @@ fun IosTextFieldRow(
         Text(
             text = label,
             color = colors.textPrimary,
-            fontSize = 16.sp,
+            fontSize = 15.sp,
             fontWeight = FontWeight.Normal,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.width(84.dp)
+            modifier = Modifier.widthIn(min = 84.dp, max = 132.dp)
         )
         Spacer(modifier = Modifier.width(8.dp))
         Box(
@@ -658,11 +676,14 @@ fun IosAlertDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        val modalBg = colors.glassSurfaceStrong.copy(
+            alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.92f)
+        )
         Column(
             modifier = Modifier
                 .width(276.dp)
                 .clip(shape)
-                .background(colors.glassSurfaceStrong, shape)
+                .background(modalBg, shape)
                 .border(0.5.dp, borderColor, shape),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {

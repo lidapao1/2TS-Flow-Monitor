@@ -21,7 +21,11 @@ object RedactedLogFormatter {
     )
 
     private val ENVELOPE_TOKEN_REGEX = Regex(
-        "(?i)((?:2TS_)?CMCC_APP_V1:|2TS_BACKUP_V2:)([A-Za-z0-9+/=_-]{8,})"
+        "(?i)((?:2TS_)?CMCC_(?:APP|REFRESH)_V1:|2TS_BACKUP_V2:)([A-Za-z0-9+/=_-]{8,})"
+    )
+
+    private val UNICOM_PAIR_TOKEN_REGEX = Regex(
+        "\\b([A-Za-z0-9_-]{24,})#([A-Za-z0-9_-]{16,})\\b"
     )
 
     private val WEBHOOK_PATH_SECRET_REGEX = Regex(
@@ -34,6 +38,9 @@ object RedactedLogFormatter {
         out = PHONE_REGEX.replace(out) { m -> "${m.groupValues[1]}****${m.groupValues[2]}" }
         out = ENVELOPE_TOKEN_REGEX.replace(out) { m ->
             "${m.groupValues[1]}${maskSecretValue(m.groupValues[2])}"
+        }
+        out = UNICOM_PAIR_TOKEN_REGEX.replace(out) { m ->
+            "${maskSecretValue(m.groupValues[1])}#${maskSecretValue(m.groupValues[2])}"
         }
         out = WEBHOOK_PATH_SECRET_REGEX.replace(out) { m ->
             "${m.groupValues[1]}${maskSecretValue(m.groupValues[2])}"

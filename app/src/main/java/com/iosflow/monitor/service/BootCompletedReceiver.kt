@@ -25,10 +25,10 @@ class BootCompletedReceiver : BroadcastReceiver() {
             return
         }
         val appContext = context.applicationContext
-        KeepAliveScheduler.ensureScheduled(appContext)
+        val storage = FlowStorage.getInstance(appContext)
+        KeepAliveScheduler.ensureScheduled(appContext, storageOverride = storage)
         com.iosflow.monitor.widget.FlowAppWidgetProvider.updateAll(appContext)
         QuickMonitorTileService.requestSync(appContext)
-        val storage = FlowStorage.getInstance(appContext)
         val settings = storage.settings.value
         val shouldStart = shouldAutoStartOverlayForAction(
             action = action,

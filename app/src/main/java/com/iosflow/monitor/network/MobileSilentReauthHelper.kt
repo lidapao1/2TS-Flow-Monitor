@@ -192,8 +192,10 @@ object MobileSilentReauthHelper {
         lastHardFailByAccount[account.id] = account.cookie.hashCode() to System.currentTimeMillis()
     }
 
-    private fun clearHardFail(accountId: String) {
-        lastHardFailByAccount.remove(accountId)
+    internal fun clearHardFail(accountId: String) {
+        if (accountId.isNotBlank()) {
+            lastHardFailByAccount.remove(accountId)
+        }
     }
 
     internal fun isAuthenticatedMobilePayload(bucketKey: String, jsonText: String): Boolean {
@@ -538,7 +540,14 @@ object MobileSilentReauthHelper {
                             detectedAuthPhone = phone
                         }
                         if (!isSimPhoneCompatible(account.phone, detectedAuthPhone)) {
-                            completeFailure("sim_phone_mismatch")
+                            val wv = webView
+                            if (currentStage == RenewStage.STAGE1_SSO && wv != null) {
+                                detectedAuthPhone = ""
+                                capturedPayloads.clear()
+                                enterStage2TouchFreeAuth(wv, "stage1_foreign_sim_purged")
+                            } else {
+                                completeFailure("sim_phone_mismatch")
+                            }
                             return@post
                         }
                         hasVerifiedServerAuth = true
@@ -725,8 +734,12 @@ object MobileSilentReauthHelper {
             withContext(NonCancellable + Dispatchers.Main) {
                 clearPendingRunnables()
                 webView?.apply {
+                    (parent as? android.view.ViewGroup)?.removeView(this)
                     stopLoading()
+                    loadUrl("about:blank")
+                    webChromeClient = null
                     removeJavascriptInterface("IosFlowSilentBridge")
+                    clearHistory()
                     destroy()
                 }
                 webView = null
@@ -744,8 +757,17 @@ object MobileSilentReauthHelper {
     }
 
     private fun forceSeedCookies(cm: CookieManager, rawCookie: String) {
-        cm.setCookie("https://shop.10086.cn", "jsessionid-cmcc=; Domain=.10086.cn; Path=/; Max-Age=0")
-        cm.setCookie("https://login.10086.cn", "jsessionid-cmcc=; Domain=.10086.cn; Path=/; Max-Age=0")
+        val clearKeys = listOf("jsessionid-cmcc", "cmccssotoken", "uuid", "c", "defaultloginuser_p")
+        for (k in clearKeys) {
+            cm.setCookie("https://shop.10086.cn", "$k=; Domain=.10086.cn; Path=/; Max-Age=0")
+            cm.setCookie("https://login.10086.cn", "$k=; Domain=.10086.cn; Path=/; Max-Age=0")
+            cm.setCookie("https://wx.10086.cn", "$k=; Domain=.10086.cn; Path=/; Max-Age=0")
+        }
+        val clearMailKeys = listOf("a_l", "Os_SSo_Sid", "UserData", "RMKEY")
+        for (k in clearMailKeys) {
+            cm.setCookie("https://html5.mail.10086.cn", "$k=; Domain=.mail.10086.cn; Path=/; Max-Age=0")
+            cm.setCookie("https://mail.10086.cn", "$k=; Domain=.mail.10086.cn; Path=/; Max-Age=0")
+        }
         if (rawCookie.isNotBlank()) {
             seedDomainCookies(cm, rawCookie)
         }

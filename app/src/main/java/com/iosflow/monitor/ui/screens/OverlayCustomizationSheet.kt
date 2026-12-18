@@ -43,6 +43,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
@@ -98,13 +99,13 @@ private val CustomOrange = Color(0xFFFF9500)
 @Composable
 fun CustomOverlayComposePreview(
     settings: MonitorSettings,
+    modifier: Modifier = Modifier,
     templateOverride: String? = null,
     activeAccount: CarrierAccount? = null,
     latestSnapshot: FlowSnapshot? = null,
     flowDiff: FlowDiff? = null,
     pollCount: Int = 0,
-    isCompactState: Boolean = settings.compactOverlay,
-    modifier: Modifier = Modifier
+    isCompactState: Boolean = settings.compactOverlay
 ) {
     val activeTemplate = templateOverride ?: if (isCompactState) {
         settings.customSuccinctTemplate
@@ -326,15 +327,12 @@ fun OverlayCustomQuickCard(
     settings: MonitorSettings,
     onUpdateSettings: ((MonitorSettings) -> MonitorSettings) -> Unit,
     onOpenStudio: () -> Unit,
-    onOpenAlertSheet: () -> Unit = {},
-    onOpenAdvancedSheet: () -> Unit = {},
-    onOpenThemeSheet: () -> Unit = {}
+    onOpenAlertSheet: () -> Unit = {}
 ) {
     val colors = LocalLiquidColors.current
-    val activePack = remember(settings.themePackId) { ThemePackCatalog.findById(settings.themePackId) }
     IosGroupedSection(
-        title = "自定义与高级设置",
-        footer = "支持 1TS/1TS+ 全量变量、[文字](#HEX) 变色、{高亮}(#HEX)、`等宽` 及透明无底模式；点击上方预设可一键套用。"
+        title = "自定义模板与跳点告警",
+        footer = "支持 1TS/1TS+ 全量变量、[文字](#HEX) 变色、{高亮}(#HEX)、`等宽` 及透明无底模式；点击预设可一键套用。"
     ) {
         IosRow(
             icon = Icons.Rounded.AutoAwesome,
@@ -407,16 +405,6 @@ fun OverlayCustomQuickCard(
         }
         IosRowDivider()
         IosRow(
-            icon = Icons.Rounded.Palette,
-            iconTint = activePack.accentColor,
-            title = "主题皮肤与悬浮窗底图",
-            subtitle = "奶龙 / 奶娃 / 二次元 · 自己放图片进背景与悬浮窗",
-            trailingText = "${activePack.emoji} ${activePack.name}",
-            showChevron = true,
-            onClick = onOpenThemeSheet
-        )
-        IosRowDivider()
-        IosRow(
             icon = Icons.Rounded.ColorLens,
             iconTint = CustomBlue,
             title = "悬浮窗文案与样式工坊",
@@ -438,15 +426,6 @@ fun OverlayCustomQuickCard(
             },
             showChevron = true,
             onClick = onOpenAlertSheet
-        )
-        IosRowDivider()
-        IosRow(
-            icon = Icons.Rounded.Tune,
-            iconTint = CustomIndigo,
-            title = "高级设置 (计跳 / IP / 省电 / 缓存)",
-            subtitle = "不限量计免、IP138多源查询、30分钟限频、自动签到与TLS兼容",
-            showChevron = true,
-            onClick = onOpenAdvancedSheet
         )
     }
 }
@@ -486,7 +465,7 @@ fun OverlayTemplateStudioSheet(
         }
     }
 
-    val sheetBg = if (colors.isDark) Color(0xFF141416) else Color(0xFFF2F2F7)
+    val sheetBg = colors.glassSurfaceStrong.copy(alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.95f))
     val maxHeight = (LocalConfiguration.current.screenHeightDp.dp * 0.94f).coerceAtLeast(460.dp)
 
     Dialog(
@@ -547,9 +526,10 @@ fun OverlayTemplateStudioSheet(
                         .padding(horizontal = 16.dp)
                 ) {
                     Text(
-                        text = "取消",
+                        text = "完成",
                         color = CustomBlue,
                         fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
                             .align(Alignment.CenterStart)
                             .clickable(onClick = onDismiss)
@@ -560,18 +540,23 @@ fun OverlayTemplateStudioSheet(
                         color = colors.textPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.align(Alignment.Center)
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(horizontal = 72.dp)
                     )
                     Text(
-                        text = if (settings.customOverlayTextEnabled) "已启用 ✓" else "立即启用",
+                        text = if (settings.customOverlayTextEnabled) "已启用 ✓" else "启用模板",
                         color = if (settings.customOverlayTextEnabled) CustomGreen else CustomBlue,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
                             .clickable {
-                                onUpdateSettings { it.copy(customOverlayTextEnabled = true) }
-                                onDismiss()
+                                val nextState = !settings.customOverlayTextEnabled
+                                onUpdateSettings { it.copy(customOverlayTextEnabled = nextState) }
+                                onShowToast(if (nextState) "已启用自定义悬浮窗模板" else "已切回标准 1TS 悬浮窗样式")
                             }
                             .padding(vertical = 4.dp)
                     )
@@ -1035,8 +1020,8 @@ fun OverlayTemplateStudioSheet(
                         IosRow(
                             icon = Icons.Rounded.Refresh,
                             iconTint = CustomBlue,
-                            title = "展开态保留「刷新/重置/微胶囊」按钮",
-                            subtitle = "点按自定义展开卡片底部保留快捷操控按钮",
+                            title = "展开态保留快捷操控按钮",
+                            subtitle = "点按自定义展开卡片底部保留「刷新 / 重置 / 微胶囊」按钮",
                             trailingContent = {
                                 IosSwitch(
                                     checked = settings.showExpandedActionButtons,
@@ -1045,15 +1030,6 @@ fun OverlayTemplateStudioSheet(
                                     }
                                 )
                             }
-                        )
-                        IosRowDivider()
-                        IosRow(
-                            icon = Icons.Rounded.Tune,
-                            iconTint = CustomOrange,
-                            title = "重置悬浮窗位置到默认",
-                            subtitle = "当悬浮窗滑到屏幕边缘外时一键归位",
-                            showChevron = true,
-                            onClick = onResetOverlayPosition
                         )
                     }
                     Spacer(modifier = Modifier.height(bottomInset + 10.dp))

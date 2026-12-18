@@ -4,13 +4,10 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import com.iosflow.monitor.model.AccountKeepAliveStats
-import com.iosflow.monitor.model.AlertMode
-import com.iosflow.monitor.model.AuthMode
 import com.iosflow.monitor.model.BucketCategory
 import com.iosflow.monitor.model.CachedLogEntry
 import com.iosflow.monitor.model.Carrier
 import com.iosflow.monitor.model.CarrierAccount
-import com.iosflow.monitor.model.CustomServiceLink
 import com.iosflow.monitor.model.DailyFlowStat
 import com.iosflow.monitor.model.FlowHistoryEntry
 import com.iosflow.monitor.model.FlowSnapshot
@@ -18,18 +15,23 @@ import com.iosflow.monitor.model.MonitorSettings
 import com.iosflow.monitor.model.SharedCardUsage
 import com.iosflow.monitor.model.SpeedTestRecord
 import com.iosflow.monitor.model.SubPackageItem
-import com.iosflow.monitor.model.ThemePreference
 import com.iosflow.monitor.network.HttpClientProvider
 import com.iosflow.monitor.network.MultiCarrierRepository
 import com.iosflow.monitor.service.QuickMonitorTileService
 import com.iosflow.monitor.ui.theme.ThemePackCatalog
 import com.iosflow.monitor.widget.FlowAppWidgetProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 
 class FlowStorage private constructor(context: Context) {
@@ -39,6 +41,62 @@ class FlowStorage private constructor(context: Context) {
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val lock = Any()
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val pendingPrefMutations = linkedMapOf<String, Any?>()
+    private val flushScheduled = AtomicBoolean(false)
+    @Volatile
+    private var overlayDesiredCache = false
+
+    private fun stagePrefString(key: String, value: String?) {
+        synchronized(lock) {
+            pendingPrefMutations[key] = value
+        }
+        schedulePrefFlush()
+    }
+
+    private fun stagePrefBoolean(key: String, value: Boolean) {
+        synchronized(lock) {
+            pendingPrefMutations[key] = value
+        }
+        schedulePrefFlush()
+    }
+
+    private fun stagePrefRemovals(vararg keys: String) {
+        synchronized(lock) {
+            for (k in keys) pendingPrefMutations[k] = null
+        }
+        schedulePrefFlush()
+    }
+
+    private fun schedulePrefFlush() {
+        if (flushScheduled.compareAndSet(false, true)) {
+            ioScope.launch {
+                delay(35L)
+                flushPendingPrefsNow()
+            }
+        }
+    }
+
+    internal fun flushPendingPrefsNow() {
+        flushScheduled.set(false)
+        val batch: Map<String, Any?> = synchronized(lock) {
+            if (pendingPrefMutations.isEmpty()) return
+            LinkedHashMap(pendingPrefMutations).also { pendingPrefMutations.clear() }
+        }
+        val editor = prefs.edit()
+        for ((k, v) in batch) {
+            when (v) {
+                null -> editor.remove(k)
+                is String -> editor.putString(k, v)
+                is Boolean -> editor.putBoolean(k, v)
+            }
+        }
+        editor.apply()
+        val hasMore = synchronized(lock) { pendingPrefMutations.isNotEmpty() }
+        if (hasMore) {
+            schedulePrefFlush()
+        }
+    }
 
     private val _accounts = MutableStateFlow<List<CarrierAccount>>(emptyList())
     val accounts: StateFlow<List<CarrierAccount>> = _accounts.asStateFlow()
@@ -114,9 +172,6 @@ class FlowStorage private constructor(context: Context) {
     init {
         com.iosflow.monitor.network.MobileSilentReauthHelper.init(context.applicationContext)
         loadFromPrefs()
-        runCatching {
-            com.iosflow.monitor.service.KeepAliveScheduler.ensureScheduled(context.applicationContext)
-        }
     }
 
     private fun applyRuntimeSettingsPolicies(s: MonitorSettings) {
@@ -337,35 +392,49 @@ class FlowStorage private constructor(context: Context) {
             _requestCacheLogs.value = emptyList()
             _errorCacheLogs.value = emptyList()
             _lastDiagnosticLog.value = ""
-            prefs.edit()
-                .remove(KEY_REQUEST_CACHE_LOGS)
-                .remove(KEY_ERROR_CACHE_LOGS)
-                .remove(KEY_DIAGNOSTIC_LOG)
-                .apply()
+            stagePrefRemovals(KEY_REQUEST_CACHE_LOGS, KEY_ERROR_CACHE_LOGS, KEY_DIAGNOSTIC_LOG)
         }
     }
+
+    private var cachedDailySignMap: MutableMap<String, String> = mutableMapOf()
+    private var lastAutoResetDateCache: String = ""
 
     fun hasSignedInOnDate(accountId: String, dateKey: String): Boolean {
         if (accountId.isBlank() || dateKey.isBlank()) return false
         synchronized(lock) {
-            return parseSignDateMap(prefs.getString(KEY_DAILY_SIGN_DATE_MAP, null))[accountId] == dateKey
+            return cachedDailySignMap[accountId] == dateKey
         }
     }
 
     fun markSignedInOnDate(accountId: String, dateKey: String) {
         if (accountId.isBlank() || dateKey.isBlank()) return
         synchronized(lock) {
-            val map = parseSignDateMap(prefs.getString(KEY_DAILY_SIGN_DATE_MAP, null)).toMutableMap()
-            map[accountId] = dateKey
+            cachedDailySignMap[accountId] = dateKey
             val root = JSONObject()
-            map.forEach { (k, v) -> root.put(k, v) }
-            prefs.edit().putString(KEY_DAILY_SIGN_DATE_MAP, root.toString()).apply()
+            cachedDailySignMap.forEach { (k, v) -> root.put(k, v) }
+            stagePrefString(KEY_DAILY_SIGN_DATE_MAP, root.toString())
         }
     }
 
     fun clearDailySignMarks() {
         synchronized(lock) {
-            prefs.edit().remove(KEY_DAILY_SIGN_DATE_MAP).apply()
+            cachedDailySignMap.clear()
+            stagePrefRemovals(KEY_DAILY_SIGN_DATE_MAP)
+        }
+    }
+
+    fun getLastAutoResetDate(): String {
+        synchronized(lock) {
+            return lastAutoResetDateCache
+        }
+    }
+
+    fun setLastAutoResetDate(dateKey: String) {
+        synchronized(lock) {
+            if (lastAutoResetDateCache != dateKey) {
+                lastAutoResetDateCache = dateKey
+                stagePrefString(KEY_LAST_AUTO_RESET_DATE, dateKey)
+            }
         }
     }
 
@@ -424,7 +493,7 @@ class FlowStorage private constructor(context: Context) {
 
             if (_activeAccountId.value == null || current.none { it.id == _activeAccountId.value }) {
                 _activeAccountId.value = account.id
-                prefs.edit().putString(KEY_ACTIVE_ACCOUNT_ID, account.id).apply()
+                stagePrefString(KEY_ACTIVE_ACCOUNT_ID, account.id)
             }
             if (_lastErrorByAccount.value.containsKey(account.id)) {
                 val nextErr = _lastErrorByAccount.value.toMutableMap().apply { remove(account.id) }
@@ -439,6 +508,7 @@ class FlowStorage private constructor(context: Context) {
             }
             MultiCarrierRepository.invalidateAccount(account.id, account.phone)
         }
+        runCatching { com.iosflow.monitor.service.KeepAliveScheduler.ensureScheduled(appContext, storageOverride = this) }
     }
 
     fun deleteAccount(id: String) {
@@ -452,7 +522,7 @@ class FlowStorage private constructor(context: Context) {
             if (_activeAccountId.value == id) {
                 val nextId = updated.firstOrNull()?.id
                 _activeAccountId.value = nextId
-                prefs.edit().putString(KEY_ACTIVE_ACCOUNT_ID, nextId).apply()
+                stagePrefString(KEY_ACTIVE_ACCOUNT_ID, nextId)
                 _lastQueryError.value = null
             }
             val nextBaseMap = _baselineByAccount.value.toMutableMap().apply { remove(id) }
@@ -474,6 +544,16 @@ class FlowStorage private constructor(context: Context) {
             val nextCounts = _pollCountByAccount.value.toMutableMap().apply { remove(id) }
             val nextKeepAlive = _keepAliveStatsByAccount.value.toMutableMap().apply { remove(id) }
             val nextErrors = _lastErrorByAccount.value.toMutableMap().apply { remove(id) }
+            val nextOverrides = _categoryOverrides.value.filterKeys { !it.startsWith("${id}::") }
+            if (nextOverrides.size != _categoryOverrides.value.size) {
+                _categoryOverrides.value = nextOverrides
+                persistCategoryOverrides(nextOverrides)
+            }
+            if (cachedDailySignMap.remove(id) != null) {
+                val signRoot = JSONObject()
+                cachedDailySignMap.forEach { (k, v) -> signRoot.put(k, v) }
+                stagePrefString(KEY_DAILY_SIGN_DATE_MAP, signRoot.toString())
+            }
             _historyByAccount.value = nextHistory
             _dailyStatsByAccount.value = nextDaily
             _pollCountByAccount.value = nextCounts
@@ -484,6 +564,8 @@ class FlowStorage private constructor(context: Context) {
             persistKeepAliveStats(nextKeepAlive)
             persistLastErrors(nextErrors)
         }
+        runCatching { com.iosflow.monitor.service.KeepAliveScheduler.ensureScheduled(appContext, storageOverride = this) }
+        syncExternalSurfaces()
     }
 
     fun historyFor(accountId: String?): List<FlowHistoryEntry> {
@@ -520,7 +602,7 @@ class FlowStorage private constructor(context: Context) {
             val previousId = _activeAccountId.value
             if (previousId != id) {
                 _activeAccountId.value = id
-                prefs.edit().putString(KEY_ACTIVE_ACCOUNT_ID, id).apply()
+                stagePrefString(KEY_ACTIVE_ACCOUNT_ID, id)
                 syncActiveSnapshotsFromMapsLocked(id)
                 _lastQueryError.value = _lastErrorByAccount.value[id]
             }
@@ -607,31 +689,38 @@ class FlowStorage private constructor(context: Context) {
                 _baselineSnapshot.value = newBaseline
                 _previousSnapshot.value = newPrevious
                 _latestSnapshot.value = finalSnapshot
-                persistSnapshot(KEY_BASELINE_SNAPSHOT, newBaseline)
-                persistSnapshot(KEY_PREVIOUS_SNAPSHOT, newPrevious)
-                persistSnapshot(KEY_LATEST_SNAPSHOT, finalSnapshot)
             }
 
-            // Record poll count + timeline entry (max 60 per account)
+            // Record poll count + timeline entry (max 60 per account) using unified traffic rules
+            val curSettings = _settings.value
+            val computedDiff = FlowCalculator.computeDiff(
+                baseline = newBaseline,
+                previous = newPrevious,
+                current = finalSnapshot,
+                unlimitedCountAsFree = curSettings.unlimitedCountAsFree,
+                provinceCountAsFree = curSettings.provinceCountAsFree,
+                includePublicFreeInDelta = curSettings.includePublicFreeInDelta
+            )
             val nextPollCount = (_pollCountByAccount.value[finalSnapshot.accountId] ?: 0) + 1
             val nextCounts = _pollCountByAccount.value.toMutableMap().apply {
                 put(finalSnapshot.accountId, nextPollCount)
             }
-            val rawStepJump = if (!resetBaseline && !autoRebase && newPrevious.accountId == finalSnapshot.accountId && newPrevious !== finalSnapshot) {
-                max(0.0, finalSnapshot.domesticUsedMb - newPrevious.domesticUsedMb)
-            } else 0.0
-            val rawStepFree = if (!resetBaseline && !autoRebase && newPrevious.accountId == finalSnapshot.accountId && newPrevious !== finalSnapshot) {
-                max(0.0, (finalSnapshot.directUsedMb - newPrevious.directUsedMb) +
-                    (finalSnapshot.publicFreeUsedMb - newPrevious.publicFreeUsedMb))
-            } else 0.0
+            val hasStepPrev = !resetBaseline && !autoRebase &&
+                newPrevious.accountId == finalSnapshot.accountId && newPrevious !== finalSnapshot
+            val rawStepJump = if (hasStepPrev) (computedDiff?.jumpFromPreviousMb ?: 0.0) else 0.0
+            val rawStepFree = if (hasStepPrev) (computedDiff?.freeDeltaFromPreviousMb ?: 0.0) else 0.0
             val stepJump = sanitizeSinglePollStepDelta(rawStepJump, MAX_PLAUSIBLE_SINGLE_POLL_JUMP_MB)
             val stepFree = sanitizeSinglePollStepDelta(rawStepFree, MAX_PLAUSIBLE_SINGLE_POLL_FREE_MB)
-            val totalJump = max(0.0, finalSnapshot.domesticUsedMb - newBaseline.domesticUsedMb)
-            val totalFree = max(
-                0.0,
-                (finalSnapshot.directUsedMb - newBaseline.directUsedMb) +
-                    (finalSnapshot.publicFreeUsedMb - newBaseline.publicFreeUsedMb)
-            )
+            val totalJump = if (resetBaseline || autoRebase) 0.0 else max(0.0, computedDiff?.jumpFromBaselineMb ?: 0.0)
+            val totalFree = if (resetBaseline || autoRebase) {
+                0.0
+            } else {
+                max(
+                    0.0,
+                    (computedDiff?.directDeltaFromBaselineMb ?: 0.0) +
+                        if (curSettings.includePublicFreeInDelta) (computedDiff?.publicFreeDeltaFromBaselineMb ?: 0.0) else 0.0
+                )
+            }
             val entry = FlowHistoryEntry(
                 timestampMillis = finalSnapshot.queryTimeMillis,
                 totalUsedMb = safeDouble(finalSnapshot.totalUsedMb),
@@ -680,7 +769,11 @@ class FlowStorage private constructor(context: Context) {
             val baseAnchor = newBaseline.queryTimeMillis.takeIf { it > 0L } ?: finalSnapshot.queryTimeMillis
             val resolvedStart = prevStats?.sessionStartMillis?.takeIf { it > 0L } ?: baseAnchor
             val isWebViewHeal = finalSnapshot.rawSummary.contains("[WebView自愈]")
-            val isSsoRenew = shouldCountSnapshotAsSsoRenewal(finalSnapshot.rawSummary, finalSnapshot.updatedCookie)
+            val isSsoRenew = shouldCountSnapshotAsSsoRenewal(
+                rawSummary = finalSnapshot.rawSummary,
+                updatedCookie = finalSnapshot.updatedCookie,
+                updatedToken = finalSnapshot.updatedToken
+            )
             val nextStats = AccountKeepAliveStats(
                 accountId = finalSnapshot.accountId,
                 sessionStartMillis = resolvedStart,
@@ -727,13 +820,43 @@ class FlowStorage private constructor(context: Context) {
             val latest = _latestSnapshot.value ?: return
             _baselineSnapshot.value = latest
             _previousSnapshot.value = latest
-            persistSnapshot(KEY_BASELINE_SNAPSHOT, latest)
-            persistSnapshot(KEY_PREVIOUS_SNAPSHOT, latest)
             val nextBaseMap = _baselineByAccount.value.toMutableMap().apply { put(latest.accountId, latest) }
             val nextPrevMap = _previousByAccount.value.toMutableMap().apply { put(latest.accountId, latest) }
             _baselineByAccount.value = nextBaseMap
             _previousByAccount.value = nextPrevMap
             persistSnapshotsByAccount(nextBaseMap, nextPrevMap, _latestByAccount.value)
+        }
+        syncExternalSurfaces()
+    }
+
+    fun resetAllBaselinesToCurrent() {
+        synchronized(lock) {
+            val latestMap = _latestByAccount.value
+            if (latestMap.isEmpty()) {
+                val activeLatest = _latestSnapshot.value ?: return
+                _baselineSnapshot.value = activeLatest
+                _previousSnapshot.value = activeLatest
+                val singleMap = mapOf(activeLatest.accountId to activeLatest)
+                _baselineByAccount.value = singleMap
+                _previousByAccount.value = singleMap
+                persistSnapshotsByAccount(singleMap, singleMap, singleMap)
+            } else {
+                val nextBaseMap = _baselineByAccount.value.toMutableMap()
+                val nextPrevMap = _previousByAccount.value.toMutableMap()
+                for ((accId, snap) in latestMap) {
+                    nextBaseMap[accId] = snap
+                    nextPrevMap[accId] = snap
+                }
+                _baselineByAccount.value = nextBaseMap
+                _previousByAccount.value = nextPrevMap
+                _activeAccountId.value?.let { activeId ->
+                    latestMap[activeId]?.let { activeSnap ->
+                        _baselineSnapshot.value = activeSnap
+                        _previousSnapshot.value = activeSnap
+                    }
+                }
+                persistSnapshotsByAccount(nextBaseMap, nextPrevMap, latestMap)
+            }
         }
         syncExternalSurfaces()
     }
@@ -757,7 +880,7 @@ class FlowStorage private constructor(context: Context) {
     fun setDiagnosticLog(log: String) {
         val trimmed = if (log.length > MAX_LOG_LENGTH) log.takeLast(MAX_LOG_LENGTH) else log
         _lastDiagnosticLog.value = trimmed
-        prefs.edit().putString(KEY_DIAGNOSTIC_LOG, trimmed).apply()
+        stagePrefString(KEY_DIAGNOSTIC_LOG, trimmed)
     }
 
     fun setOverlayRunning(running: Boolean) {
@@ -765,7 +888,9 @@ class FlowStorage private constructor(context: Context) {
     }
 
     fun setOverlayDesired(desired: Boolean) {
-        prefs.edit().putBoolean(KEY_OVERLAY_DESIRED, desired).apply()
+        overlayDesiredCache = desired
+        stagePrefBoolean(KEY_OVERLAY_DESIRED, desired)
+        runCatching { com.iosflow.monitor.service.KeepAliveScheduler.ensureScheduled(appContext, storageOverride = this) }
     }
 
     private var foregroundActivityCount = 0
@@ -786,9 +911,7 @@ class FlowStorage private constructor(context: Context) {
         }
     }
 
-    fun isOverlayDesired(): Boolean {
-        return prefs.getBoolean(KEY_OVERLAY_DESIRED, false)
-    }
+    fun isOverlayDesired(): Boolean = overlayDesiredCache
 
     fun recordSpeedTest(record: SpeedTestRecord) {
         synchronized(lock) {
@@ -801,7 +924,7 @@ class FlowStorage private constructor(context: Context) {
     fun clearSpeedHistory() {
         synchronized(lock) {
             _speedHistory.value = emptyList()
-            prefs.edit().remove(KEY_SPEED_HISTORY).apply()
+            stagePrefRemovals(KEY_SPEED_HISTORY)
         }
     }
 
@@ -829,23 +952,30 @@ class FlowStorage private constructor(context: Context) {
     }
 
     fun exportBackupPayload(includeSecrets: Boolean = true): String {
-        val (accs, curSettings) = synchronized(lock) { _accounts.value to _settings.value }
-        return BackupCodec.encodeClipboardPayload(accs, curSettings, includeSecrets)
+        val (accs, curSettings, curOverrides) = synchronized(lock) {
+            Triple(_accounts.value, _settings.value, _categoryOverrides.value)
+        }
+        return BackupCodec.encodeClipboardPayload(accs, curSettings, includeSecrets, curOverrides)
     }
 
     fun exportBackupPrettyJson(includeSecrets: Boolean = true): String {
-        val (accs, curSettings) = synchronized(lock) { _accounts.value to _settings.value }
-        return BackupCodec.buildBackupJson(accs, curSettings, includeSecrets).toString(2)
+        val (accs, curSettings, curOverrides) = synchronized(lock) {
+            Triple(_accounts.value, _settings.value, _categoryOverrides.value)
+        }
+        return BackupCodec.buildBackupJson(accs, curSettings, includeSecrets, curOverrides).toString(2)
     }
 
     fun importBackupPayload(raw: String): Result<Int> {
         return runCatching {
-            val decoded = BackupCodec.decodeBackup(raw)
+            val decoded = BackupCodec.decodeBackupFull(raw)
                 ?: throw IllegalArgumentException("备份格式无法识别或已损坏")
-            val (importedAccounts, importedSettings) = decoded
+            val importedAccounts = decoded.accounts
+            val importedSettings = decoded.settings
+            val importedOverrides = decoded.categoryOverrides
             synchronized(lock) {
                 val merged = _accounts.value.toMutableList()
                 val touchedIds = mutableSetOf<String>()
+                val remappedAccountIds = mutableMapOf<String, String>()
                 var importedAccountCount = 0
                 for (incoming in importedAccounts) {
                     val incomingMasked = BackupCodec.isMaskedAccount(incoming)
@@ -860,6 +990,7 @@ class FlowStorage private constructor(context: Context) {
                     if (existingIdx >= 0) {
                         val existing = merged[existingIdx]
                         touchedIds += existing.id
+                        remappedAccountIds[incoming.id] = existing.id
                         merged[existingIdx] = incoming.copy(
                             id = existing.id,
                             cookie = if (incoming.cookie == BackupCodec.MASKED_SECRET) existing.cookie else incoming.cookie,
@@ -873,6 +1004,7 @@ class FlowStorage private constructor(context: Context) {
                         )
                     } else {
                         touchedIds += incoming.id
+                        remappedAccountIds[incoming.id] = incoming.id
                         merged.add(
                             incoming.copy(
                                 cookie = if (incoming.cookie == BackupCodec.MASKED_SECRET) "" else incoming.cookie,
@@ -885,6 +1017,22 @@ class FlowStorage private constructor(context: Context) {
                 _accounts.value = merged
                 persistAccounts(merged)
                 merged.forEach { MultiCarrierRepository.invalidateAccount(it.id, it.phone) }
+                if (importedOverrides.isNotEmpty() && importedAccountCount > 0) {
+                    val nextOverrides = _categoryOverrides.value.toMutableMap()
+                    for ((rawKey, cat) in importedOverrides) {
+                        val sepIdx = rawKey.indexOf("::")
+                        if (sepIdx > 0) {
+                            val srcId = rawKey.substring(0, sepIdx)
+                            val titlePart = rawKey.substring(sepIdx + 2)
+                            val targetId = remappedAccountIds[srcId] ?: srcId
+                            if (merged.any { it.id == targetId } && titlePart.isNotEmpty()) {
+                                nextOverrides[overrideKey(targetId, titlePart)] = cat
+                            }
+                        }
+                    }
+                    _categoryOverrides.value = nextOverrides
+                    persistCategoryOverrides(nextOverrides)
+                }
                 if (touchedIds.isNotEmpty()) {
                     val nextErr = _lastErrorByAccount.value.toMutableMap()
                     var errChanged = false
@@ -901,21 +1049,39 @@ class FlowStorage private constructor(context: Context) {
                 }
                 if (_activeAccountId.value == null && merged.isNotEmpty()) {
                     _activeAccountId.value = merged.first().id
-                    prefs.edit().putString(KEY_ACTIVE_ACCOUNT_ID, merged.first().id).apply()
+                    stagePrefString(KEY_ACTIVE_ACCOUNT_ID, merged.first().id)
                 }
                 if (importedSettings != null) {
+                    val curLocal = _settings.value
+                    val isConfigOnlyImport = importedAccountCount == 0
+                    val sanitizedBgSource = if (importedSettings.activeBgSource.startsWith("gallery:")) {
+                        val fileName = File(importedSettings.activeBgSource.removePrefix("gallery:")).name
+                        if (File(themeGalleryDir(), fileName).isFile) {
+                            "gallery:$fileName"
+                        } else {
+                            ThemePackCatalog.findById(importedSettings.themePackId).assetPath?.let { "asset:$it" } ?: ""
+                        }
+                    } else {
+                        importedSettings.activeBgSource
+                    }
                     val preserved = importedSettings.copy(
-                        disclaimerAccepted = true,
+                        disclaimerAccepted = if (isConfigOnlyImport) curLocal.disclaimerAccepted else true,
+                        ignoreSslCertEnabled = if (isConfigOnlyImport) curLocal.ignoreSslCertEnabled else importedSettings.ignoreSslCertEnabled,
+                        ignoreHostnameVerifierEnabled = if (isConfigOnlyImport) curLocal.ignoreHostnameVerifierEnabled else importedSettings.ignoreHostnameVerifierEnabled,
                         webhookUrl = if (importedSettings.webhookUrl == BackupCodec.MASKED_SECRET) {
-                            _settings.value.webhookUrl
+                            curLocal.webhookUrl
                         } else {
                             importedSettings.webhookUrl
-                        }
+                        },
+                        activeBgSource = sanitizedBgSource,
+                        customAppBgEnabled = importedSettings.customAppBgEnabled && sanitizedBgSource.isNotEmpty(),
+                        customStickerUsed = importedSettings.customStickerUsed && hasCustomSticker()
                     )
                     _settings.value = preserved
                     persistSettings(preserved)
                     applyRuntimeSettingsPolicies(preserved)
                 }
+                runCatching { com.iosflow.monitor.service.KeepAliveScheduler.ensureScheduled(appContext, storageOverride = this) }
                 syncExternalSurfaces()
                 importedAccountCount
             }
@@ -992,20 +1158,13 @@ class FlowStorage private constructor(context: Context) {
         _baselineSnapshot.value = nextBase
         _previousSnapshot.value = nextPrev
         _latestSnapshot.value = nextLatest
-        persistSnapshot(KEY_BASELINE_SNAPSHOT, nextBase)
-        persistSnapshot(KEY_PREVIOUS_SNAPSHOT, nextPrev)
-        persistSnapshot(KEY_LATEST_SNAPSHOT, nextLatest)
     }
 
     private fun clearSnapshotsLocked() {
         _baselineSnapshot.value = null
         _previousSnapshot.value = null
         _latestSnapshot.value = null
-        prefs.edit()
-            .remove(KEY_BASELINE_SNAPSHOT)
-            .remove(KEY_PREVIOUS_SNAPSHOT)
-            .remove(KEY_LATEST_SNAPSHOT)
-            .apply()
+        stagePrefRemovals(KEY_BASELINE_SNAPSHOT, KEY_PREVIOUS_SNAPSHOT, KEY_LATEST_SNAPSHOT)
     }
 
     private fun loadFromPrefs() {
@@ -1116,6 +1275,16 @@ class FlowStorage private constructor(context: Context) {
             val loadedErrors = prefs.getString(KEY_LAST_ERROR_MAP, null)?.let(::parseLastErrors) ?: emptyMap()
             _lastErrorByAccount.value = loadedErrors
             _lastQueryError.value = resolvedActiveId?.let { loadedErrors[it] }
+            overlayDesiredCache = prefs.getBoolean(KEY_OVERLAY_DESIRED, false)
+            cachedDailySignMap = parseSignDateMap(prefs.getString(KEY_DAILY_SIGN_DATE_MAP, null)).toMutableMap()
+            lastAutoResetDateCache = prefs.getString(KEY_LAST_AUTO_RESET_DATE, "") ?: ""
+            if (prefs.contains(KEY_BASELINE_SNAPSHOT) ||
+                prefs.contains(KEY_PREVIOUS_SNAPSHOT) ||
+                prefs.contains(KEY_LATEST_SNAPSHOT)
+            ) {
+                persistSnapshotsByAccount(baseMap, prevMap, latestMap)
+                stagePrefRemovals(KEY_BASELINE_SNAPSHOT, KEY_PREVIOUS_SNAPSHOT, KEY_LATEST_SNAPSHOT)
+            }
         }
     }
 
@@ -1133,7 +1302,7 @@ class FlowStorage private constructor(context: Context) {
                 }
             )
         }
-        prefs.edit().putString(key, arr.toString()).apply()
+        stagePrefString(key, arr.toString())
     }
 
     private fun parseCacheLogs(raw: String): List<CachedLogEntry> {
@@ -1179,7 +1348,7 @@ class FlowStorage private constructor(context: Context) {
                 root.put(accId, msg)
             }
         }
-        prefs.edit().putString(KEY_LAST_ERROR_MAP, root.toString()).apply()
+        stagePrefString(KEY_LAST_ERROR_MAP, root.toString())
     }
 
     private fun parseLastErrors(raw: String): Map<String, String> {
@@ -1201,7 +1370,7 @@ class FlowStorage private constructor(context: Context) {
     private fun persistCategoryOverrides(map: Map<String, BucketCategory>) {
         val root = JSONObject()
         map.forEach { (key, cat) -> root.put(key, cat.name) }
-        prefs.edit().putString(KEY_CATEGORY_OVERRIDES, root.toString()).apply()
+        stagePrefString(KEY_CATEGORY_OVERRIDES, root.toString())
     }
 
     private fun parseCategoryOverrides(raw: String): Map<String, BucketCategory> {
@@ -1221,439 +1390,87 @@ class FlowStorage private constructor(context: Context) {
     }
 
     private fun persistKeepAliveStats(map: Map<String, AccountKeepAliveStats>) {
-        val root = JSONObject()
-        map.forEach { (accId, st) ->
-            root.put(
-                accId,
-                JSONObject().apply {
-                    put("ss", st.sessionStartMillis)
-                    put("ls", st.lastSuccessMillis)
-                    put("lh", st.lastHeartbeatMillis)
-                    put("sr", st.ssoRenewCount)
-                    put("wh", st.webViewHealCount)
-                    put("bh", st.bgHeartbeatCount)
-                    put("cs", st.consecutiveSuccessCount)
-                    put("lc", st.lastChannel)
-                }
-            )
-        }
-        prefs.edit().putString(KEY_KEEP_ALIVE_STATS, root.toString()).apply()
+        stagePrefString(KEY_KEEP_ALIVE_STATS, FlowStorageJsonCodec.serializeKeepAliveStats(map))
     }
 
-    private fun parseKeepAliveStats(raw: String): Map<String, AccountKeepAliveStats> {
-        return runCatching {
-            val root = JSONObject(raw)
-            val out = mutableMapOf<String, AccountKeepAliveStats>()
-            val keys = root.keys()
-            while (keys.hasNext()) {
-                val accId = keys.next()
-                val o = root.optJSONObject(accId) ?: continue
-                out[accId] = AccountKeepAliveStats(
-                    accountId = accId,
-                    sessionStartMillis = o.optLong("ss", 0L),
-                    lastSuccessMillis = o.optLong("ls", 0L),
-                    lastHeartbeatMillis = o.optLong("lh", 0L),
-                    ssoRenewCount = o.optInt("sr", 0),
-                    webViewHealCount = o.optInt("wh", 0),
-                    bgHeartbeatCount = o.optInt("bh", 0),
-                    consecutiveSuccessCount = o.optInt("cs", 0),
-                    lastChannel = o.optString("lc", "")
-                )
-            }
-            out
-        }.getOrDefault(emptyMap())
-    }
+    private fun parseKeepAliveStats(raw: String): Map<String, AccountKeepAliveStats> =
+        FlowStorageJsonCodec.parseKeepAliveStats(raw)
 
     private fun persistSpeedHistory(list: List<SpeedTestRecord>) {
-        val arr = JSONArray()
-        for (r in list) {
-            arr.put(
-                JSONObject().apply {
-                    put("ts", r.timestampMillis)
-                    put("node", r.nodeName)
-                    put("dl", safeDouble(r.downloadMbps))
-                    put("ul", safeDouble(r.uploadMbps))
-                    put("ping", r.pingMs)
-                    put("used", safeDouble(r.usedMb))
-                    put("ip", r.exitIp)
-                }
-            )
-        }
-        prefs.edit().putString(KEY_SPEED_HISTORY, arr.toString()).apply()
+        stagePrefString(KEY_SPEED_HISTORY, FlowStorageJsonCodec.serializeSpeedHistory(list))
     }
 
-    private fun parseSpeedHistory(raw: String): List<SpeedTestRecord> {
-        return runCatching {
-            val arr = JSONArray(raw)
-            buildList(arr.length()) {
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    add(
-                        SpeedTestRecord(
-                            timestampMillis = o.optLong("ts", 0L),
-                            nodeName = o.optString("node", ""),
-                            downloadMbps = safeDouble(o.optDouble("dl", 0.0)),
-                            uploadMbps = safeDouble(o.optDouble("ul", 0.0)),
-                            pingMs = o.optInt("ping", 0),
-                            usedMb = safeDouble(o.optDouble("used", 0.0)),
-                            exitIp = o.optString("ip", "")
-                        )
-                    )
-                }
-            }
-        }.getOrDefault(emptyList())
-    }
+    private fun parseSpeedHistory(raw: String): List<SpeedTestRecord> =
+        FlowStorageJsonCodec.parseSpeedHistory(raw)
 
     private fun persistSnapshotsByAccount(
         baseMap: Map<String, FlowSnapshot>,
         prevMap: Map<String, FlowSnapshot>,
         latestMap: Map<String, FlowSnapshot>
     ) {
-        val allIds = (baseMap.keys + prevMap.keys + latestMap.keys).distinct()
-        val root = JSONObject()
-        for (accId in allIds) {
-            val bucket = JSONObject()
-            baseMap[accId]?.let { bucket.put("base", snapshotToJson(it)) }
-            prevMap[accId]?.let { bucket.put("prev", snapshotToJson(it)) }
-            latestMap[accId]?.let { bucket.put("latest", snapshotToJson(it)) }
-            if (bucket.length() > 0) {
-                root.put(accId, bucket)
-            }
-        }
-        prefs.edit().putString(KEY_SNAPSHOTS_BY_ACCOUNT, root.toString()).apply()
+        val serialized = FlowStorageJsonCodec.serializeSnapshotsByAccount(
+            baseMap = baseMap,
+            prevMap = prevMap,
+            latestMap = latestMap,
+            keepRawInHistory = _settings.value.cachePackageRawEnabled
+        )
+        stagePrefString(KEY_SNAPSHOTS_BY_ACCOUNT, serialized)
     }
 
     private fun parseSnapshotsByAccount(
         raw: String
-    ): Triple<MutableMap<String, FlowSnapshot>, MutableMap<String, FlowSnapshot>, MutableMap<String, FlowSnapshot>> {
-        val baseMap = mutableMapOf<String, FlowSnapshot>()
-        val prevMap = mutableMapOf<String, FlowSnapshot>()
-        val latestMap = mutableMapOf<String, FlowSnapshot>()
-        runCatching {
-            val root = JSONObject(raw)
-            val keys = root.keys()
-            while (keys.hasNext()) {
-                val accId = keys.next()
-                val bucket = root.optJSONObject(accId) ?: continue
-                bucket.optJSONObject("base")?.toString()?.let(::parseSnapshot)?.let { baseMap[accId] = it }
-                bucket.optJSONObject("prev")?.toString()?.let(::parseSnapshot)?.let { prevMap[accId] = it }
-                bucket.optJSONObject("latest")?.toString()?.let(::parseSnapshot)?.let { latestMap[accId] = it }
-            }
-        }
-        return Triple(baseMap, prevMap, latestMap)
-    }
+    ): Triple<MutableMap<String, FlowSnapshot>, MutableMap<String, FlowSnapshot>, MutableMap<String, FlowSnapshot>> =
+        FlowStorageJsonCodec.parseSnapshotsByAccount(raw)
 
     private fun persistAccounts(list: List<CarrierAccount>) {
         val arr = JSONArray()
         for (acc in list) {
             arr.put(accountToJson(acc))
         }
-        prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).apply()
-    }
-
-    private fun persistSnapshot(key: String, snapshot: FlowSnapshot?) {
-        val editor = prefs.edit()
-        if (snapshot == null) {
-            editor.remove(key)
-        } else {
-            editor.putString(key, snapshotToJson(snapshot).toString())
-        }
-        editor.apply()
+        stagePrefString(KEY_ACCOUNTS, arr.toString())
     }
 
     private fun settingsToJson(s: MonitorSettings): JSONObject = BackupCodec.settingsToJson(s)
 
     private fun persistSettings(s: MonitorSettings) {
-        prefs.edit().putString(KEY_SETTINGS, settingsToJson(s).toString()).apply()
+        stagePrefString(KEY_SETTINGS, settingsToJson(s).toString())
     }
 
     private fun persistHistoryAndCounts(
         historyMap: Map<String, List<FlowHistoryEntry>>,
         countsMap: Map<String, Int>
     ) {
-        val histRoot = JSONObject()
-        historyMap.forEach { (accId, list) ->
-            val arr = JSONArray()
-            for (e in list) {
-                arr.put(
-                    JSONObject().apply {
-                        put("ts", e.timestampMillis)
-                        put("tu", safeDouble(e.totalUsedMb))
-                        put("du", safeDouble(e.domesticUsedMb))
-                        put("ru", safeDouble(e.directUsedMb))
-                        put("pu", safeDouble(e.publicFreeUsedMb))
-                        put("sj", safeDouble(e.stepJumpMb))
-                        put("sf", safeDouble(e.stepFreeMb))
-                        put("tj", safeDouble(e.totalJumpMb))
-                        put("tf", safeDouble(e.totalFreeMb))
-                        put("pi", e.pollIndex)
-                    }
-                )
-            }
-            histRoot.put(accId, arr)
+        val (histJson, countsJson) = FlowStorageJsonCodec.serializeHistoryAndCounts(historyMap, countsMap)
+        synchronized(lock) {
+            pendingPrefMutations[KEY_HISTORY_MAP] = histJson
+            pendingPrefMutations[KEY_POLL_COUNTS] = countsJson
         }
-        val countsRoot = JSONObject()
-        countsMap.forEach { (accId, cnt) -> countsRoot.put(accId, cnt) }
-        prefs.edit()
-            .putString(KEY_HISTORY_MAP, histRoot.toString())
-            .putString(KEY_POLL_COUNTS, countsRoot.toString())
-            .apply()
+        schedulePrefFlush()
     }
 
-    private fun parseHistoryMap(raw: String): Map<String, List<FlowHistoryEntry>> {
-        return runCatching {
-            val root = JSONObject(raw)
-            val result = mutableMapOf<String, List<FlowHistoryEntry>>()
-            val keys = root.keys()
-            while (keys.hasNext()) {
-                val accId = keys.next()
-                val arr = root.optJSONArray(accId) ?: continue
-                val list = buildList(arr.length()) {
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        add(
-                            FlowHistoryEntry(
-                                timestampMillis = o.optLong("ts", 0L),
-                                totalUsedMb = safeDouble(o.optDouble("tu", 0.0)),
-                                domesticUsedMb = safeDouble(o.optDouble("du", 0.0)),
-                                directUsedMb = safeDouble(o.optDouble("ru", 0.0)),
-                                publicFreeUsedMb = safeDouble(o.optDouble("pu", 0.0)),
-                                stepJumpMb = safeDouble(o.optDouble("sj", 0.0)),
-                                stepFreeMb = safeDouble(o.optDouble("sf", 0.0)),
-                                totalJumpMb = safeDouble(o.optDouble("tj", 0.0)),
-                                totalFreeMb = safeDouble(o.optDouble("tf", 0.0)),
-                                pollIndex = o.optInt("pi", i + 1)
-                            )
-                        )
-                    }
-                }
-                result[accId] = list
-            }
-            result
-        }.getOrDefault(emptyMap())
-    }
+    private fun parseHistoryMap(raw: String): Map<String, List<FlowHistoryEntry>> =
+        FlowStorageJsonCodec.parseHistoryMap(raw)
 
-    private fun parsePollCounts(raw: String): Map<String, Int> {
-        return runCatching {
-            val root = JSONObject(raw)
-            val result = mutableMapOf<String, Int>()
-            val keys = root.keys()
-            while (keys.hasNext()) {
-                val accId = keys.next()
-                result[accId] = root.optInt(accId, 0)
-            }
-            result
-        }.getOrDefault(emptyMap())
-    }
+    private fun parsePollCounts(raw: String): Map<String, Int> =
+        FlowStorageJsonCodec.parsePollCounts(raw)
 
     private fun persistDailyStats(dailyMap: Map<String, List<DailyFlowStat>>) {
-        val root = JSONObject()
-        dailyMap.forEach { (accId, list) ->
-            val arr = JSONArray()
-            for (d in list) {
-                arr.put(
-                    JSONObject().apply {
-                        put("dk", d.dateKey)
-                        put("dd", safeDouble(d.domesticDeltaMb))
-                        put("fd", safeDouble(d.freeDeltaMb))
-                        put("ed", safeDouble(d.endDomesticUsedMb))
-                        put("ef", safeDouble(d.endFreeUsedMb))
-                        put("sc", d.sampleCount)
-                    }
-                )
-            }
-            root.put(accId, arr)
-        }
-        prefs.edit().putString(KEY_DAILY_STATS_MAP, root.toString()).apply()
+        stagePrefString(KEY_DAILY_STATS_MAP, FlowStorageJsonCodec.serializeDailyStats(dailyMap))
     }
 
-    private fun parseDailyStatsMap(raw: String): Map<String, List<DailyFlowStat>> {
-        return runCatching {
-            val root = JSONObject(raw)
-            val result = mutableMapOf<String, List<DailyFlowStat>>()
-            val keys = root.keys()
-            while (keys.hasNext()) {
-                val accId = keys.next()
-                val arr = root.optJSONArray(accId) ?: continue
-                val list = buildList(arr.length()) {
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        val dk = o.optString("dk", "")
-                        if (dk.isNotBlank()) {
-                            add(
-                                DailyFlowStat(
-                                    dateKey = dk,
-                                    domesticDeltaMb = safeDouble(o.optDouble("dd", 0.0)),
-                                    freeDeltaMb = safeDouble(o.optDouble("fd", 0.0)),
-                                    endDomesticUsedMb = safeDouble(o.optDouble("ed", 0.0)),
-                                    endFreeUsedMb = safeDouble(o.optDouble("ef", 0.0)),
-                                    sampleCount = o.optInt("sc", 1)
-                                )
-                            )
-                        }
-                    }
-                }
-                result[accId] = list
-            }
-            result
-        }.getOrDefault(emptyMap())
-    }
+    private fun parseDailyStatsMap(raw: String): Map<String, List<DailyFlowStat>> =
+        FlowStorageJsonCodec.parseDailyStatsMap(raw)
 
     private fun accountToJson(acc: CarrierAccount): JSONObject = BackupCodec.accountToJson(acc)
 
     private fun parseAccounts(raw: String): List<CarrierAccount> = BackupCodec.parseAccounts(raw)
 
-    private fun snapshotToJson(s: FlowSnapshot): JSONObject = JSONObject().apply {
-        put("accountId", s.accountId)
-        put("carrier", s.carrier.name)
-        put("packageName", s.packageName)
-        put("queryTimeMillis", s.queryTimeMillis)
-        put("totalUsedMb", safeDouble(s.totalUsedMb))
-        put("totalRemainMb", safeDouble(s.totalRemainMb))
-        put("totalQuotaMb", safeDouble(s.totalQuotaMb))
-        put("domesticUsedMb", safeDouble(s.domesticUsedMb))
-        put("domesticRemainMb", safeDouble(s.domesticRemainMb))
-        put("directUsedMb", safeDouble(s.directUsedMb))
-        put("directRemainMb", safeDouble(s.directRemainMb))
-        put("publicFreeUsedMb", safeDouble(s.publicFreeUsedMb))
-        put("updatedCookie", s.updatedCookie ?: JSONObject.NULL)
-        put("rawSummary", s.rawSummary)
-        put("balanceText", s.balanceText)
-        put("voiceText", s.voiceText)
-        put("pointsText", s.pointsText)
-        put("networkMetaText", s.networkMetaText)
-        val itemsArr = JSONArray()
-        for (item in s.items) {
-            val sharedArr = JSONArray()
-            for (sc in item.sharedCards) {
-                sharedArr.put(
-                    JSONObject().apply {
-                        put("label", sc.label)
-                        put("usedMb", safeDouble(sc.usedMb))
-                    }
-                )
-            }
-            itemsArr.put(
-                JSONObject().apply {
-                    put("title", item.title)
-                    put("category", item.category.name)
-                    put("usedMb", safeDouble(item.usedMb))
-                    put("remainMb", safeDouble(item.remainMb))
-                    put("totalMb", safeDouble(item.totalMb))
-                    put("isUnlimited", item.isUnlimited)
-                    put("endDate", item.endDate)
-                    put("isUnshared", item.isUnshared)
-                    put("sharedCards", sharedArr)
-                    if (item.carryOverTotalMb >= 0.0) {
-                        put("carryOverUsedMb", safeDouble(item.carryOverUsedMb))
-                        put("carryOverRemainMb", safeDouble(item.carryOverRemainMb))
-                        put("carryOverTotalMb", safeDouble(item.carryOverTotalMb))
-                    }
-                    item.originalCategory?.let { put("origCategory", it.name) }
-                }
-            )
-        }
-        put("items", itemsArr)
-    }
-
-    private fun parseSnapshot(raw: String): FlowSnapshot? {
-        return try {
-            val obj = JSONObject(raw)
-            val accountId = obj.optString("accountId", "")
-            if (accountId.isBlank()) return null
-
-            val itemsArr = obj.optJSONArray("items") ?: JSONArray()
-            val rawItems = buildList(itemsArr.length()) {
-                for (i in 0 until itemsArr.length()) {
-                    val itemObj = itemsArr.optJSONObject(i) ?: continue
-                    val sharedArr = itemObj.optJSONArray("sharedCards")
-                    val sharedCards = if (sharedArr != null) {
-                        buildList(sharedArr.length()) {
-                            for (j in 0 until sharedArr.length()) {
-                                val scObj = sharedArr.optJSONObject(j) ?: continue
-                                val lbl = scObj.optString("label", "")
-                                if (lbl.isNotBlank()) {
-                                    add(
-                                        SharedCardUsage(
-                                            label = lbl,
-                                            usedMb = safeDouble(scObj.optDouble("usedMb", 0.0))
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        emptyList()
-                    }
-                    val origCategory = itemObj.optString("origCategory", "")
-                        .takeIf { it.isNotBlank() }
-                        ?.let { enumValueOrDefault(it, BucketCategory.DOMESTIC) }
-                    add(
-                        SubPackageItem(
-                            title = itemObj.optString("title", ""),
-                            category = enumValueOrDefault(itemObj.optString("category"), BucketCategory.DOMESTIC),
-                            usedMb = safeDouble(itemObj.optDouble("usedMb", 0.0)),
-                            remainMb = safeDouble(itemObj.optDouble("remainMb", 0.0)),
-                            totalMb = safeDouble(itemObj.optDouble("totalMb", 0.0)),
-                            isUnlimited = itemObj.optBoolean("isUnlimited", false),
-                            endDate = itemObj.optString("endDate", ""),
-                            isUnshared = itemObj.optBoolean("isUnshared", false),
-                            sharedCards = sharedCards,
-                            carryOverUsedMb = itemObj.optDouble("carryOverUsedMb", -1.0),
-                            carryOverRemainMb = itemObj.optDouble("carryOverRemainMb", -1.0),
-                            carryOverTotalMb = itemObj.optDouble("carryOverTotalMb", -1.0),
-                            originalCategory = origCategory
-                        )
-                    )
-                }
-            }
-
-            val updatedCookie = if (obj.has("updatedCookie") && !obj.isNull("updatedCookie")) {
-                obj.optString("updatedCookie", "").takeIf { it.isNotEmpty() }
-            } else {
-                null
-            }
-
-            val rawSnapshot = FlowSnapshot(
-                accountId = accountId,
-                carrier = enumValueOrDefault(obj.optString("carrier"), Carrier.UNICOM),
-                packageName = obj.optString("packageName", ""),
-                queryTimeMillis = obj.optLong("queryTimeMillis", 0L),
-                totalUsedMb = safeDouble(obj.optDouble("totalUsedMb", 0.0)),
-                totalRemainMb = safeDouble(obj.optDouble("totalRemainMb", 0.0)),
-                totalQuotaMb = safeDouble(obj.optDouble("totalQuotaMb", 0.0)),
-                domesticUsedMb = safeDouble(obj.optDouble("domesticUsedMb", 0.0)),
-                domesticRemainMb = safeDouble(obj.optDouble("domesticRemainMb", 0.0)),
-                directUsedMb = safeDouble(obj.optDouble("directUsedMb", 0.0)),
-                directRemainMb = safeDouble(obj.optDouble("directRemainMb", 0.0)),
-                publicFreeUsedMb = safeDouble(obj.optDouble("publicFreeUsedMb", 0.0)),
-                items = rawItems,
-                updatedCookie = updatedCookie,
-                rawSummary = obj.optString("rawSummary", ""),
-                balanceText = obj.optString("balanceText", "-"),
-                voiceText = obj.optString("voiceText", "-"),
-                pointsText = obj.optString("pointsText", "-"),
-                networkMetaText = obj.optString("networkMetaText", "")
-            )
-            FlowCalculator.sanitizeSnapshotNonTrafficItems(rawSnapshot)
-        } catch (_: Exception) {
-            null
-        }
-    }
+    private fun parseSnapshot(raw: String): FlowSnapshot? = FlowStorageJsonCodec.parseSnapshot(raw)
 
     private fun parseSettings(raw: String): MonitorSettings = BackupCodec.parseSettings(raw)
 
     private fun safeDouble(value: Double): Double =
         if (value.isNaN() || value.isInfinite()) 0.0 else value
-
-    private inline fun <reified T : Enum<T>> enumValueOrDefault(name: String?, default: T): T {
-        if (name.isNullOrBlank()) return default
-        return try {
-            enumValueOf<T>(name)
-        } catch (_: IllegalArgumentException) {
-            default
-        }
-    }
 
     companion object {
         private val FOLDED_PKG_SUFFIX_REGEX = Regex("\\s*×\\d+包$")
@@ -1754,9 +1571,14 @@ class FlowStorage private constructor(context: Context) {
         private fun safeDoubleStatic(value: Double): Double =
             if (value.isNaN() || value.isInfinite()) 0.0 else value
 
+        private val DATE_KEY_FMT: java.time.format.DateTimeFormatter =
+            java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd", java.util.Locale.US)
+
         fun formatDateKey(timestampMillis: Long): String {
             val ts = if (timestampMillis > 0L) timestampMillis else System.currentTimeMillis()
-            return java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date(ts))
+            return java.time.Instant.ofEpochMilli(ts)
+                .atZone(java.time.ZoneId.systemDefault())
+                .format(DATE_KEY_FMT)
         }
 
         fun sanitizeSinglePollStepDelta(rawMb: Double, maxPlausibleMb: Double): Double {
@@ -1764,11 +1586,16 @@ class FlowStorage private constructor(context: Context) {
             return rawMb
         }
 
-        fun shouldCountSnapshotAsSsoRenewal(rawSummary: String, updatedCookie: String?): Boolean {
+        fun shouldCountSnapshotAsSsoRenewal(
+            rawSummary: String,
+            updatedCookie: String?,
+            updatedToken: String? = null
+        ): Boolean {
             return rawSummary.contains("[SSO续期]") ||
                 rawSummary.contains("[WebView自愈]") ||
                 rawSummary.contains("[蜂窝免密自愈]") ||
-                (rawSummary.contains("App长效") && !updatedCookie.isNullOrBlank())
+                rawSummary.contains("[自动换票]") ||
+                (rawSummary.contains("App长效") && (!updatedCookie.isNullOrBlank() || !updatedToken.isNullOrBlank()))
         }
 
         fun updateDailyStatsList(
@@ -1880,15 +1707,33 @@ class FlowStorage private constructor(context: Context) {
         fun shouldAutoRebaseBaseline(baseline: FlowSnapshot, current: FlowSnapshot): Boolean {
             if (baseline.accountId != current.accountId) return false
             if (baseline.items.isEmpty() || current.items.isEmpty()) return false
-            val itemCountDiff = kotlin.math.abs(current.items.size - baseline.items.size)
+            // 1. Structural expansion (e.g., partial 4-pack bootstrap replaced by full 95-pack snapshot).
+            // Never rebase onto a partial shrinkage where sub-endpoints temporarily dropped items & quota.
+            val itemExpansion = current.items.size - baseline.items.size
             val quotaDiffMb = kotlin.math.abs(current.totalQuotaMb - baseline.totalQuotaMb)
-            return itemCountDiff >= 5 && quotaDiffMb >= 10_240.0
+            if (itemExpansion >= 5 && quotaDiffMb >= 10_240.0) {
+                return true
+            }
+            // 2. Monthly billing-cycle rollover: item count stays intact and remaining quota replenishes
+            // while cumulative usage drops sharply (>= 100 MB drop to < 25% of previous usage).
+            val minIntactItems = ((baseline.items.size * 3) / 4).coerceAtLeast(1)
+            val itemsIntact = current.items.size >= minIntactItems
+            val remainReplenishedOrStable = current.totalRemainMb + 1.0 >= baseline.totalRemainMb ||
+                current.domesticRemainMb + 1.0 >= baseline.domesticRemainMb
+            val totalRolledOver = baseline.totalUsedMb >= 150.0 &&
+                current.totalUsedMb <= baseline.totalUsedMb * 0.25 &&
+                (baseline.totalUsedMb - current.totalUsedMb) >= 100.0
+            val domesticRolledOver = baseline.domesticUsedMb >= 150.0 &&
+                current.domesticUsedMb <= baseline.domesticUsedMb * 0.25 &&
+                (baseline.domesticUsedMb - current.domesticUsedMb) >= 100.0
+            return itemsIntact && remainReplenishedOrStable && (totalRolledOver || domesticRolledOver)
         }
 
         private val PRESERVED_EXTRA_KEYS = listOf(
             "mobilePassword", "telecomPassword", "password",
             "token_online", "token", "provinceCode", "cityCode", "v2",
-            "deviceId", "cmccLoginPath", "cmccUserAgent",
+            "deviceId", "deviceCode", "appId", "desmobile", "version", "userId",
+            "cmccLoginPath", "cmccUserAgent",
             "mobileH5Gateway", "mobileH5Xk",
             "cmccAppDirect", "cmccAppDeviceId"
         )
@@ -1905,9 +1750,16 @@ class FlowStorage private constructor(context: Context) {
                 newObj.has("cmccLoginPath") ||
                 newObj.optBoolean("cmccAppDirect", false) ||
                 (newObj.has("mobileH5Gateway") && !newObj.optBoolean("mobileH5Gateway", false))
+            val isSwitchingAwayFromAppDirect = newObj.has("deviceId") ||
+                newObj.has("cmccLoginPath") ||
+                newObj.optBoolean("mobileH5Gateway", false) ||
+                (newObj.has("cmccAppDirect") && !newObj.optBoolean("cmccAppDirect", false))
             var modified = false
             for (key in PRESERVED_EXTRA_KEYS) {
                 if (isSwitchingAwayFromH5Gateway && (key == "mobileH5Gateway" || key == "mobileH5Xk")) {
+                    continue
+                }
+                if (isSwitchingAwayFromAppDirect && (key == "cmccAppDirect" || key == "cmccAppDeviceId")) {
                     continue
                 }
                 if (!newObj.has(key) && oldObj.has(key)) {
@@ -1947,6 +1799,7 @@ class FlowStorage private constructor(context: Context) {
         private const val KEY_REQUEST_CACHE_LOGS = "request_cache_logs_json"
         private const val KEY_ERROR_CACHE_LOGS = "error_cache_logs_json"
         private const val KEY_DAILY_SIGN_DATE_MAP = "daily_sign_date_map_json"
+        private const val KEY_LAST_AUTO_RESET_DATE = "last_auto_reset_date_key"
         private const val MAX_HISTORY_PER_ACCOUNT = 60
         private const val MAX_CACHE_LOG_ENTRIES = 30
         private const val MAX_DAILY_STATS_DAYS = 35
@@ -1959,410 +1812,23 @@ class FlowStorage private constructor(context: Context) {
         private var instance: FlowStorage? = null
 
         fun getInstance(context: Context): FlowStorage {
-            return instance ?: synchronized(this) {
-                instance ?: FlowStorage(context.applicationContext).also { instance = it }
+            instance?.let { return it }
+            var newlyCreated: FlowStorage? = null
+            val resolved = synchronized(this) {
+                instance ?: FlowStorage(context.applicationContext).also {
+                    instance = it
+                    newlyCreated = it
+                }
             }
-        }
-    }
-}
-
-internal object BackupCodec {
-    const val BACKUP_PREFIX = "2TS_BACKUP_V2:"
-    const val MASKED_SECRET = "[MASKED]"
-
-    fun encodeClipboardPayload(
-        accounts: List<CarrierAccount>,
-        settings: MonitorSettings,
-        includeSecrets: Boolean = true
-    ): String {
-        val raw = buildBackupJson(accounts, settings, includeSecrets).toString()
-        val encoded = java.util.Base64.getEncoder().encodeToString(raw.toByteArray(Charsets.UTF_8))
-        return "$BACKUP_PREFIX$encoded"
-    }
-
-    fun buildBackupJson(
-        accounts: List<CarrierAccount>,
-        settings: MonitorSettings,
-        includeSecrets: Boolean = true
-    ): JSONObject {
-        val accArray = JSONArray()
-        for (acc in accounts) {
-            val sanitized = if (includeSecrets) acc else maskAccountSecrets(acc)
-            accArray.put(accountToJson(sanitized))
-        }
-        val exportSettings = if (includeSecrets || settings.webhookUrl.isBlank()) {
-            settings
-        } else {
-            settings.copy(webhookUrl = MASKED_SECRET)
-        }
-        return JSONObject().apply {
-            put("schema", 2)
-            put("app", "2TS")
-            put("exportedAt", System.currentTimeMillis())
-            put("includeSecrets", includeSecrets)
-            put("settings", settingsToJson(exportSettings))
-            put("accounts", accArray)
-        }
-    }
-
-    fun decodeBackup(raw: String): Pair<List<CarrierAccount>, MonitorSettings?>? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return null
-        val jsonText = if (trimmed.startsWith(BACKUP_PREFIX)) {
-            val payload = trimmed.removePrefix(BACKUP_PREFIX).trim()
-            runCatching {
-                String(java.util.Base64.getDecoder().decode(payload), Charsets.UTF_8)
-            }.getOrNull() ?: return null
-        } else {
-            trimmed
-        }
-        return runCatching {
-            val root = JSONObject(jsonText)
-            val accArr = root.optJSONArray("accounts") ?: return null
-            val accounts = parseAccounts(accArr.toString())
-            val settingsObj = root.optJSONObject("settings")
-            val parsedSettings = settingsObj?.let { parseSettings(it.toString()) }
-            accounts to parsedSettings
-        }.getOrNull()
-    }
-
-    fun isMaskedAccount(acc: CarrierAccount): Boolean {
-        return acc.cookie == MASKED_SECRET ||
-            acc.token == MASKED_SECRET ||
-            acc.appId == MASKED_SECRET ||
-            acc.phone == MASKED_SECRET ||
-            acc.phone.contains("****") ||
-            acc.extraJson.contains(MASKED_SECRET)
-    }
-
-    fun buildRestorePreviewMessage(raw: String): String? {
-        val (accounts, parsedSettings) = decodeBackup(raw) ?: return null
-        val credentialAccounts = accounts.filterNot { isMaskedAccount(it) }
-        if (credentialAccounts.isEmpty()) {
-            if (parsedSettings == null) return null
-            return "识别到脱敏配置分享：仅恢复悬浮窗样式、阈值与月结日配置（自动跳过不含密钥的脱敏账号，本机现有账号不受影响）。"
-        }
-        val summary = credentialAccounts.groupingBy { it.carrier.shortName }.eachCount().entries
-            .joinToString("、") { "${it.key}×${it.value}" }
-        return "识别到完整备份：包含 ${credentialAccounts.size} 个账号（$summary）" +
-            (if (parsedSettings != null) "及监控配置" else "") +
-            "。\n相同手机号的账号将自动合并更新，其余本机账号保留。"
-    }
-
-    private fun maskAccountSecrets(acc: CarrierAccount): CarrierAccount {
-        val maskedExtra = if (acc.extraJson.trim().startsWith("{")) {
-            runCatching {
-                val obj = JSONObject(acc.extraJson)
-                if (obj.has("mobilePassword")) obj.put("mobilePassword", MASKED_SECRET)
-                if (obj.has("telecomPassword")) obj.put("telecomPassword", MASKED_SECRET)
-                if (obj.has("password")) obj.put("password", MASKED_SECRET)
-                if (obj.has("token")) obj.put("token", MASKED_SECRET)
-                if (obj.has("token_online")) obj.put("token_online", MASKED_SECRET)
-                if (obj.has("mobileH5Xk")) obj.put("mobileH5Xk", MASKED_SECRET)
-                if (obj.has("xk")) obj.put("xk", MASKED_SECRET)
-                if (obj.has("cellNum")) obj.put("cellNum", MASKED_SECRET)
-                obj.toString()
-            }.getOrDefault(acc.extraJson)
-        } else {
-            acc.extraJson
-        }
-        val maskedPhone = when {
-            acc.phone.length >= 7 -> "${acc.phone.take(3)}****${acc.phone.takeLast(4)}"
-            acc.phone.isNotBlank() -> MASKED_SECRET
-            else -> ""
-        }
-        return acc.copy(
-            phone = maskedPhone,
-            cookie = if (acc.cookie.isNotBlank()) MASKED_SECRET else "",
-            token = if (acc.token.isNotBlank()) MASKED_SECRET else "",
-            appId = if (acc.appId.isNotBlank()) MASKED_SECRET else "",
-            extraJson = maskedExtra
-        )
-    }
-
-    fun accountToJson(acc: CarrierAccount): JSONObject = JSONObject().apply {
-        put("id", acc.id)
-        put("name", acc.name)
-        put("carrier", acc.carrier.name)
-        put("authMode", acc.authMode.name)
-        put("phone", acc.phone)
-        put("cookie", acc.cookie)
-        put("token", acc.token)
-        put("appId", acc.appId)
-        put("extraJson", acc.extraJson)
-        put("lastRefreshTime", acc.lastRefreshTime)
-        put("statusNote", acc.statusNote)
-    }
-
-    fun parseAccounts(raw: String): List<CarrierAccount> {
-        return try {
-            val arr = JSONArray(raw)
-            buildList(arr.length()) {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val id = obj.optString("id", "")
-                    if (id.isBlank()) continue
-                    add(
-                        CarrierAccount(
-                            id = id,
-                            name = obj.optString("name", ""),
-                            carrier = enumOrDefault(obj.optString("carrier"), Carrier.UNICOM),
-                            authMode = enumOrDefault(obj.optString("authMode"), AuthMode.MANUAL_COOKIE),
-                            phone = obj.optString("phone", ""),
-                            cookie = obj.optString("cookie", ""),
-                            token = obj.optString("token", ""),
-                            appId = obj.optString("appId", ""),
-                            extraJson = obj.optString("extraJson", ""),
-                            lastRefreshTime = obj.optLong("lastRefreshTime", 0L),
-                            statusNote = obj.optString("statusNote", "")
-                        )
+            if (newlyCreated != null) {
+                runCatching {
+                    com.iosflow.monitor.service.KeepAliveScheduler.ensureScheduled(
+                        context.applicationContext,
+                        storageOverride = resolved
                     )
                 }
             }
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
-    fun settingsToJson(s: MonitorSettings): JSONObject = JSONObject().apply {
-        put("refreshIntervalSec", s.refreshIntervalSec)
-        put("touchThrough", s.touchThrough)
-        put("compactOverlay", s.compactOverlay)
-        put("floatX", s.floatX)
-        put("floatY", s.floatY)
-        put("alertThresholdMb", if (s.alertThresholdMb.isNaN() || s.alertThresholdMb.isInfinite()) 0.0 else s.alertThresholdMb)
-        put("alertMode", s.alertMode.name)
-        put("rootAutoDisableData", s.rootAutoDisableData)
-        put("hideFromRecents", s.hideFromRecents)
-        put("themePreference", s.themePreference.name)
-        put("disclaimerAccepted", s.disclaimerAccepted)
-        put("accentPreset", s.accentPreset)
-        put("showOverlayNetSpeed", s.showOverlayNetSpeed)
-        put("showOverlayPollCount", s.showOverlayPollCount)
-        put("overlayEdgeSnap", s.overlayEdgeSnap)
-        put("overlayAlphaPermille", s.overlayAlphaPermille)
-        put("autoStartOnBoot", s.autoStartOnBoot)
-        put("billingCycleDay", s.billingCycleDay)
-        put("screenOffSlowPoll", s.screenOffSlowPoll)
-        put("doubleTapMiniCapsule", s.doubleTapMiniCapsule)
-        put("vpnDropAlertEnabled", s.vpnDropAlertEnabled)
-        put("lowQuotaAlertMb", if (s.lowQuotaAlertMb.isNaN() || s.lowQuotaAlertMb.isInfinite()) 0.0 else s.lowQuotaAlertMb)
-        put("webhookUrl", s.webhookUrl.trim())
-        put("hideOverlayInApp", s.hideOverlayInApp)
-        put("customOverlayTextEnabled", s.customOverlayTextEnabled)
-        put("customCloseTemplate", s.customCloseTemplate)
-        put("customOpenTemplate", s.customOpenTemplate)
-        put("customSuccinctTemplate", s.customSuccinctTemplate)
-        put("showExpandedActionButtons", s.showExpandedActionButtons)
-        put("overlayTextColorHex", s.overlayTextColorHex)
-        put("overlayTextSizeSp", s.overlayTextSizeSp)
-        put("overlayLineSpacingPermille", s.overlayLineSpacingPermille)
-        put("overlayBgColorHex", s.overlayBgColorHex)
-        put("overlayBorderEnabled", s.overlayBorderEnabled)
-        put("overlayCornerRadiusDp", s.overlayCornerRadiusDp)
-        put("overlayPaddingCsv", s.overlayPaddingCsv)
-        put("customNotificationEnabled", s.customNotificationEnabled)
-        put("notificationTitleTemplate", s.notificationTitleTemplate)
-        put("notificationBodyTemplate", s.notificationBodyTemplate)
-        put("notificationHighPriority", s.notificationHighPriority)
-        put("notificationShowRefreshBtn", s.notificationShowRefreshBtn)
-        put("notificationShowResetBtn", s.notificationShowResetBtn)
-        put("notificationShowWindowBtn", s.notificationShowWindowBtn)
-        put("notificationShowStopBtn", s.notificationShowStopBtn)
-        put("alertThresholdStepMb", if (s.alertThresholdStepMb.isNaN() || s.alertThresholdStepMb.isInfinite()) 0.0 else s.alertThresholdStepMb)
-        put("alertPopupDialogEnabled", s.alertPopupDialogEnabled)
-        put("alertOnceOnly", s.alertOnceOnly)
-        put("alertSeparateNotifications", s.alertSeparateNotifications)
-        put("customAlertTitleTemplate", s.customAlertTitleTemplate)
-        put("customAlertSubtitleTemplate", s.customAlertSubtitleTemplate)
-        put("unlimitedCountAsFree", s.unlimitedCountAsFree)
-        put("provinceCountAsFree", s.provinceCountAsFree)
-        put("includePublicFreeInDelta", s.includePublicFreeInDelta)
-        put("energySavingHideWhenScreenOff", s.energySavingHideWhenScreenOff)
-        put("networkStateAutoPause", s.networkStateAutoPause)
-        put("dailyAutoResetBaseline", s.dailyAutoResetBaseline)
-        put("queryIpEnabled", s.queryIpEnabled)
-        put("ipQueryLimitOncePerNet", s.ipQueryLimitOncePerNet)
-        put("ipSourceIndex", s.ipSourceIndex)
-        put("appFontScalePermille", s.appFontScalePermille)
-        put("exitConfirmEnabled", s.exitConfirmEnabled)
-        put("alertNotificationEnabled", s.alertNotificationEnabled)
-        put("queryBalanceEnabled", s.queryBalanceEnabled)
-        put("balanceQueryLimitEnabled", s.balanceQueryLimitEnabled)
-        put("queryPointsEnabled", s.queryPointsEnabled)
-        put("pointsQueryLimitEnabled", s.pointsQueryLimitEnabled)
-        put("autoDailySignEnabled", s.autoDailySignEnabled)
-        put("ignoreSslCertEnabled", s.ignoreSslCertEnabled)
-        put("ignoreHostnameVerifierEnabled", s.ignoreHostnameVerifierEnabled)
-        put("cacheFlowSummaryEnabled", s.cacheFlowSummaryEnabled)
-        put("cachePackageRawEnabled", s.cachePackageRawEnabled)
-        put("cacheRequestLogEnabled", s.cacheRequestLogEnabled)
-        put("cacheErrorLogEnabled", s.cacheErrorLogEnabled)
-        put("customAppBgEnabled", s.customAppBgEnabled)
-        put("customAppBgAlphaPermille", s.customAppBgAlphaPermille)
-        put("customAppBgNightAlphaPermille", s.customAppBgNightAlphaPermille)
-        put("customAppBgBlurDp", s.customAppBgBlurDp)
-        put("appCardAlphaPermille", s.appCardAlphaPermille)
-        put("appDensityScalePermille", s.appDensityScalePermille)
-        put("customServiceLinksJson", s.customServiceLinksJson)
-        put("themePackId", s.themePackId)
-        put("activeBgSource", s.activeBgSource)
-        put("randomGalleryBgOnLaunch", s.randomGalleryBgOnLaunch)
-        put("overlayBgImageEnabled", s.overlayBgImageEnabled)
-        put("overlayBgImageAlphaPermille", s.overlayBgImageAlphaPermille)
-        put("mascotStickerEnabled", s.mascotStickerEnabled)
-        put("customStickerUsed", s.customStickerUsed)
-    }
-
-    fun parseSettings(raw: String): MonitorSettings {
-        return try {
-            val obj = JSONObject(raw)
-            val thresholdRaw = obj.optDouble("alertThresholdMb", 0.0)
-            val safeThreshold = if (thresholdRaw.isNaN() || thresholdRaw.isInfinite()) 0.0 else thresholdRaw
-            val lowQuotaRaw = obj.optDouble("lowQuotaAlertMb", 0.0)
-            val safeLowQuota = if (lowQuotaRaw.isNaN() || lowQuotaRaw.isInfinite()) 0.0 else lowQuotaRaw
-            val stepRaw = obj.optDouble("alertThresholdStepMb", 0.0)
-            val safeStep = if (stepRaw.isNaN() || stepRaw.isInfinite()) 0.0 else stepRaw
-            val defaults = MonitorSettings()
-            MonitorSettings(
-                refreshIntervalSec = obj.optInt("refreshIntervalSec", 30).coerceAtLeast(5),
-                touchThrough = obj.optBoolean("touchThrough", false),
-                compactOverlay = obj.optBoolean("compactOverlay", false),
-                floatX = obj.optInt("floatX", 40),
-                floatY = obj.optInt("floatY", 220),
-                alertThresholdMb = safeThreshold.coerceAtLeast(0.0),
-                alertMode = enumOrDefault(obj.optString("alertMode"), AlertMode.SOUND_AND_VIBRATE),
-                rootAutoDisableData = obj.optBoolean("rootAutoDisableData", false),
-                hideFromRecents = obj.optBoolean("hideFromRecents", false),
-                themePreference = enumOrDefault(obj.optString("themePreference"), ThemePreference.LIGHT),
-                disclaimerAccepted = obj.optBoolean("disclaimerAccepted", false),
-                accentPreset = obj.optInt("accentPreset", 0).coerceIn(0, 7),
-                showOverlayNetSpeed = obj.optBoolean("showOverlayNetSpeed", true),
-                showOverlayPollCount = obj.optBoolean("showOverlayPollCount", true),
-                overlayEdgeSnap = obj.optBoolean("overlayEdgeSnap", true),
-                overlayAlphaPermille = obj.optInt("overlayAlphaPermille", 920).coerceIn(550, 1000),
-                autoStartOnBoot = obj.optBoolean("autoStartOnBoot", false),
-                billingCycleDay = obj.optInt("billingCycleDay", 1).coerceIn(1, 31),
-                screenOffSlowPoll = obj.optBoolean("screenOffSlowPoll", true),
-                doubleTapMiniCapsule = obj.optBoolean("doubleTapMiniCapsule", true),
-                vpnDropAlertEnabled = obj.optBoolean("vpnDropAlertEnabled", false),
-                lowQuotaAlertMb = safeLowQuota.coerceAtLeast(0.0),
-                webhookUrl = obj.optString("webhookUrl", "").trim(),
-                hideOverlayInApp = obj.optBoolean("hideOverlayInApp", true),
-                customOverlayTextEnabled = obj.optBoolean("customOverlayTextEnabled", defaults.customOverlayTextEnabled),
-                customCloseTemplate = obj.optString("customCloseTemplate", defaults.customCloseTemplate),
-                customOpenTemplate = obj.optString("customOpenTemplate", defaults.customOpenTemplate),
-                customSuccinctTemplate = obj.optString("customSuccinctTemplate", defaults.customSuccinctTemplate),
-                showExpandedActionButtons = obj.optBoolean("showExpandedActionButtons", defaults.showExpandedActionButtons),
-                overlayTextColorHex = obj.optString("overlayTextColorHex", defaults.overlayTextColorHex).trim().ifBlank { defaults.overlayTextColorHex },
-                overlayTextSizeSp = obj.optInt("overlayTextSizeSp", defaults.overlayTextSizeSp).coerceIn(8, 30),
-                overlayLineSpacingPermille = obj.optInt("overlayLineSpacingPermille", defaults.overlayLineSpacingPermille).coerceIn(700, 1600),
-                overlayBgColorHex = obj.optString("overlayBgColorHex", defaults.overlayBgColorHex).trim().ifBlank { defaults.overlayBgColorHex },
-                overlayBorderEnabled = obj.optBoolean("overlayBorderEnabled", defaults.overlayBorderEnabled),
-                overlayCornerRadiusDp = obj.optInt("overlayCornerRadiusDp", defaults.overlayCornerRadiusDp).coerceIn(0, 32),
-                overlayPaddingCsv = obj.optString("overlayPaddingCsv", defaults.overlayPaddingCsv).trim().ifBlank { defaults.overlayPaddingCsv },
-                customNotificationEnabled = obj.optBoolean("customNotificationEnabled", defaults.customNotificationEnabled),
-                notificationTitleTemplate = obj.optString("notificationTitleTemplate", defaults.notificationTitleTemplate),
-                notificationBodyTemplate = obj.optString("notificationBodyTemplate", defaults.notificationBodyTemplate),
-                notificationHighPriority = obj.optBoolean("notificationHighPriority", defaults.notificationHighPriority),
-                notificationShowRefreshBtn = obj.optBoolean("notificationShowRefreshBtn", defaults.notificationShowRefreshBtn),
-                notificationShowResetBtn = obj.optBoolean("notificationShowResetBtn", defaults.notificationShowResetBtn),
-                notificationShowWindowBtn = obj.optBoolean("notificationShowWindowBtn", defaults.notificationShowWindowBtn),
-                notificationShowStopBtn = obj.optBoolean("notificationShowStopBtn", defaults.notificationShowStopBtn),
-                alertThresholdStepMb = safeStep.coerceAtLeast(0.0),
-                alertPopupDialogEnabled = obj.optBoolean("alertPopupDialogEnabled", defaults.alertPopupDialogEnabled),
-                alertOnceOnly = obj.optBoolean("alertOnceOnly", defaults.alertOnceOnly),
-                alertSeparateNotifications = obj.optBoolean("alertSeparateNotifications", defaults.alertSeparateNotifications),
-                customAlertTitleTemplate = obj.optString("customAlertTitleTemplate", defaults.customAlertTitleTemplate),
-                customAlertSubtitleTemplate = obj.optString("customAlertSubtitleTemplate", defaults.customAlertSubtitleTemplate),
-                unlimitedCountAsFree = obj.optBoolean("unlimitedCountAsFree", defaults.unlimitedCountAsFree),
-                provinceCountAsFree = obj.optBoolean("provinceCountAsFree", defaults.provinceCountAsFree),
-                includePublicFreeInDelta = obj.optBoolean("includePublicFreeInDelta", defaults.includePublicFreeInDelta),
-                energySavingHideWhenScreenOff = obj.optBoolean("energySavingHideWhenScreenOff", defaults.energySavingHideWhenScreenOff),
-                networkStateAutoPause = obj.optBoolean("networkStateAutoPause", defaults.networkStateAutoPause),
-                dailyAutoResetBaseline = obj.optBoolean("dailyAutoResetBaseline", defaults.dailyAutoResetBaseline),
-                queryIpEnabled = obj.optBoolean("queryIpEnabled", defaults.queryIpEnabled),
-                ipQueryLimitOncePerNet = obj.optBoolean("ipQueryLimitOncePerNet", defaults.ipQueryLimitOncePerNet),
-                ipSourceIndex = obj.optInt("ipSourceIndex", defaults.ipSourceIndex).coerceIn(0, 4),
-                appFontScalePermille = obj.optInt("appFontScalePermille", defaults.appFontScalePermille).coerceIn(800, 1350),
-                exitConfirmEnabled = obj.optBoolean("exitConfirmEnabled", defaults.exitConfirmEnabled),
-                alertNotificationEnabled = obj.optBoolean("alertNotificationEnabled", defaults.alertNotificationEnabled),
-                queryBalanceEnabled = obj.optBoolean("queryBalanceEnabled", defaults.queryBalanceEnabled),
-                balanceQueryLimitEnabled = obj.optBoolean("balanceQueryLimitEnabled", defaults.balanceQueryLimitEnabled),
-                queryPointsEnabled = obj.optBoolean("queryPointsEnabled", defaults.queryPointsEnabled),
-                pointsQueryLimitEnabled = obj.optBoolean("pointsQueryLimitEnabled", defaults.pointsQueryLimitEnabled),
-                autoDailySignEnabled = obj.optBoolean("autoDailySignEnabled", defaults.autoDailySignEnabled),
-                ignoreSslCertEnabled = obj.optBoolean("ignoreSslCertEnabled", defaults.ignoreSslCertEnabled),
-                ignoreHostnameVerifierEnabled = obj.optBoolean("ignoreHostnameVerifierEnabled", defaults.ignoreHostnameVerifierEnabled),
-                cacheFlowSummaryEnabled = obj.optBoolean("cacheFlowSummaryEnabled", defaults.cacheFlowSummaryEnabled),
-                cachePackageRawEnabled = obj.optBoolean("cachePackageRawEnabled", defaults.cachePackageRawEnabled),
-                cacheRequestLogEnabled = obj.optBoolean("cacheRequestLogEnabled", defaults.cacheRequestLogEnabled),
-                cacheErrorLogEnabled = obj.optBoolean("cacheErrorLogEnabled", defaults.cacheErrorLogEnabled),
-                customAppBgEnabled = obj.optBoolean("customAppBgEnabled", defaults.customAppBgEnabled),
-                customAppBgAlphaPermille = obj.optInt("customAppBgAlphaPermille", defaults.customAppBgAlphaPermille).coerceIn(50, 950),
-                customAppBgNightAlphaPermille = obj.optInt("customAppBgNightAlphaPermille", defaults.customAppBgNightAlphaPermille).coerceIn(50, 950),
-                customAppBgBlurDp = obj.optInt("customAppBgBlurDp", defaults.customAppBgBlurDp).coerceIn(0, 25),
-                appCardAlphaPermille = obj.optInt("appCardAlphaPermille", defaults.appCardAlphaPermille).coerceIn(200, 1000),
-                appDensityScalePermille = obj.optInt("appDensityScalePermille", defaults.appDensityScalePermille).coerceIn(850, 1120),
-                customServiceLinksJson = obj.optString("customServiceLinksJson", defaults.customServiceLinksJson).ifBlank { "[]" },
-                themePackId = obj.optString("themePackId", defaults.themePackId).trim().ifBlank { defaults.themePackId },
-                activeBgSource = obj.optString("activeBgSource", defaults.activeBgSource).trim(),
-                randomGalleryBgOnLaunch = obj.optBoolean("randomGalleryBgOnLaunch", defaults.randomGalleryBgOnLaunch),
-                overlayBgImageEnabled = obj.optBoolean("overlayBgImageEnabled", defaults.overlayBgImageEnabled),
-                overlayBgImageAlphaPermille = obj.optInt("overlayBgImageAlphaPermille", defaults.overlayBgImageAlphaPermille).coerceIn(100, 850),
-                mascotStickerEnabled = obj.optBoolean("mascotStickerEnabled", defaults.mascotStickerEnabled),
-                customStickerUsed = obj.optBoolean("customStickerUsed", defaults.customStickerUsed)
-            )
-        } catch (_: Exception) {
-            MonitorSettings()
-        }
-    }
-
-    fun parseCustomServiceLinks(raw: String): List<CustomServiceLink> {
-        return runCatching {
-            val arr = JSONArray(raw.ifBlank { "[]" })
-            buildList(arr.length()) {
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val id = o.optString("id", "").trim()
-                    val title = o.optString("title", "").trim()
-                    val url = o.optString("url", "").trim()
-                    if (title.isNotEmpty() && url.isNotEmpty()) {
-                        add(
-                            CustomServiceLink(
-                                id = id.ifBlank { "srv_${i}_$title".hashCode().toString() },
-                                title = title,
-                                url = url,
-                                carrierName = o.optString("carrier", "ALL").ifBlank { "ALL" }
-                            )
-                        )
-                    }
-                }
-            }
-        }.getOrDefault(emptyList())
-    }
-
-    fun encodeCustomServiceLinks(list: List<CustomServiceLink>): String {
-        val arr = JSONArray()
-        for (item in list) {
-            arr.put(
-                JSONObject().apply {
-                    put("id", item.id)
-                    put("title", item.title.trim())
-                    put("url", item.url.trim())
-                    put("carrier", item.carrierName)
-                }
-            )
-        }
-        return arr.toString()
-    }
-
-    private inline fun <reified T : Enum<T>> enumOrDefault(name: String?, default: T): T {
-        if (name.isNullOrBlank()) return default
-        return try {
-            enumValueOf<T>(name)
-        } catch (_: IllegalArgumentException) {
-            default
+            return resolved
         }
     }
 }

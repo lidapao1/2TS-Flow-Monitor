@@ -50,7 +50,6 @@ object UnicomClient : CarrierRepository {
         "ChinaUnicom4.x/12.0.1 (com.chinaunicom.mobilebusiness; build:120001; iOS 19.2.0) Alamofire/5.9.1 unicom{version:iphone_c@12.0100}"
     private const val FIVEG_BASIC_DATA_PATH = "/servicebusiness/query/fiveg/getbasicdata"
     private const val ORDER_REL_QCI_PATH = "/servicebusiness/newOrdered/queryOrderRelationship"
-    private const val ONLINE_RECORD_PATH = "/servicebusiness/OnlineRecord/getOnlineRecordList"
     private const val META_CACHE_TTL_MS = 10 * 60_000L
 
     private val unicomNetworkMetaCache = ConcurrentHashMap<String, Pair<Long, String>>()
@@ -60,13 +59,6 @@ object UnicomClient : CarrierRepository {
             connectTimeout(5, TimeUnit.SECONDS)
             readTimeout(5, TimeUnit.SECONDS)
             writeTimeout(5, TimeUnit.SECONDS)
-        }
-
-    private val onlineRecordHttpClient
-        get() = HttpClientProvider.derivedClient("unicom_online_rec") {
-            connectTimeout(8, TimeUnit.SECONDS)
-            readTimeout(14, TimeUnit.SECONDS)
-            writeTimeout(8, TimeUnit.SECONDS)
         }
 
     data class OnlineRecordEntry(
@@ -227,12 +219,16 @@ object UnicomClient : CarrierRepository {
             is RawQueryOutcome.AuthExpired -> QueryResult.Error(
                 message = "Cookie 已失效，请重新登录或提取 Cookie",
                 authExpired = true,
-                rawDiagnostic = attemptResult.diagnostic
+                rawDiagnostic = attemptResult.diagnostic,
+                updatedCookie = refreshedCookie,
+                updatedToken = refreshedToken
             )
             is RawQueryOutcome.NetworkError -> QueryResult.Error(
                 message = attemptResult.message,
                 authExpired = false,
-                rawDiagnostic = attemptResult.diagnostic
+                rawDiagnostic = attemptResult.diagnostic,
+                updatedCookie = refreshedCookie,
+                updatedToken = refreshedToken
             )
         }
     }
@@ -372,16 +368,18 @@ object UnicomClient : CarrierRepository {
             }
             is RawQueryOutcome.AuthExpired -> {
                 diagnostics.appendLine("wt.flowQuery(AuthExpired): ${flowOutcome.diagnostic}")
+                val updatedCookie = workingCookie.takeIf { it != trimmedCookie && it.isNotBlank() }
                 return QueryResult.Error(
                     message = "联通网页 Cookie 已过期或未完成登录，请点击编辑重新网页登录",
                     authExpired = true,
-                    rawDiagnostic = diagnostics.toString().trim()
+                    rawDiagnostic = diagnostics.toString().trim(),
+                    updatedCookie = updatedCookie
                 )
             }
             is RawQueryOutcome.NetworkError -> {
                 diagnostics.appendLine("wt.flowQuery(NetErr): ${flowOutcome.diagnostic}")
+                val updatedCookie = workingCookie.takeIf { it != trimmedCookie && it.isNotBlank() }
                 if (!cachedFlowJson.isNullOrBlank()) {
-                    val updatedCookie = workingCookie.takeIf { it != trimmedCookie && it.isNotBlank() }
                     return parseFlowResponse(
                         account = account,
                         rawJson = cachedFlowJson,
@@ -393,7 +391,8 @@ object UnicomClient : CarrierRepository {
                 return QueryResult.Error(
                     message = flowOutcome.message,
                     authExpired = false,
-                    rawDiagnostic = diagnostics.toString().trim()
+                    rawDiagnostic = diagnostics.toString().trim(),
+                    updatedCookie = updatedCookie
                 )
             }
         }
@@ -495,6 +494,12 @@ object UnicomClient : CarrierRepository {
                 if (body == "\"999999\"" || body == "999999") {
                     return RawQueryOutcome.AuthExpired("Unicom WT returned 999999 (unauthenticated)") to currentCookie
                 }
+                if (isUnicomTransientMaintenanceBody(body)) {
+                    return RawQueryOutcome.NetworkError(
+                        message = "联通网厅服务繁忙或升级维护中，稍后自动重试",
+                        diagnostic = "wt.flowQuery maintenance: ${body.take(250)}"
+                    ) to currentCookie
+                }
                 val json = try {
                     JSONObject(body)
                 } catch (e: Exception) {
@@ -507,6 +512,12 @@ object UnicomClient : CarrierRepository {
                     "packageName", "resources", "MlResources", "RzbResources", "TwResources", "unshared"
                 )
                 if (!hasFlowData) {
+                    if (isUnicomTransientMaintenanceJson(json)) {
+                        return RawQueryOutcome.NetworkError(
+                            message = "联通网厅系统繁忙，稍后自动重试",
+                            diagnostic = "wt.flowQuery busy JSON: ${body.take(350)}"
+                        ) to currentCookie
+                    }
                     return RawQueryOutcome.AuthExpired(
                         "Missing flow fields in WT JSON: ${body.take(350)}"
                     ) to currentCookie
@@ -656,7 +667,23 @@ object UnicomClient : CarrierRepository {
         ) {
             return true
         }
-        return code.isNotBlank() && code != "0" && code != "0000"
+        return false
+    }
+
+    private fun isUnicomTransientMaintenanceBody(rawBody: String): Boolean {
+        val t = rawBody.trim()
+        if (t.isEmpty()) return true
+        return t.equals("busy", ignoreCase = true) ||
+            Regex("系统繁忙|系统升级|服务升级|维护中|稍后再试|Service Unavailable|Bad Gateway|Gateway Time-?out", RegexOption.IGNORE_CASE)
+                .containsMatchIn(t)
+    }
+
+    private fun isUnicomTransientMaintenanceJson(json: JSONObject): Boolean {
+        val msg = json.optString("desc", "")
+            .ifBlank { json.optString("dsc", "") }
+            .ifBlank { json.optString("msg", "") }
+            .ifBlank { json.optString("message", "") }
+        return Regex("系统繁忙|系统升级|服务升级|维护中|稍后再试|网络繁忙|超时").containsMatchIn(msg)
     }
 
     private fun refreshCookieOnline(
@@ -795,6 +822,12 @@ object UnicomClient : CarrierRepository {
                         diagnostic = "flowQuery HTTP ${response.code}: ${body.take(300)}"
                     )
                 }
+                if (isUnicomTransientMaintenanceBody(body)) {
+                    return RawQueryOutcome.NetworkError(
+                        message = "联通接口繁忙或维护中，稍后自动重试",
+                        diagnostic = "flowQuery maintenance: ${body.take(300)}"
+                    )
+                }
                 val json = try {
                     JSONObject(body)
                 } catch (e: Exception) {
@@ -807,6 +840,12 @@ object UnicomClient : CarrierRepository {
                     "packageName", "resources", "MlResources", "RzbResources", "TwResources", "unshared"
                 )
                 if (!hasFlowData) {
+                    if (isUnicomTransientMaintenanceJson(json)) {
+                        return RawQueryOutcome.NetworkError(
+                            message = "联通系统繁忙，稍后自动重试",
+                            diagnostic = "flowQuery busy JSON: ${body.take(400)}"
+                        )
+                    }
                     return RawQueryOutcome.AuthExpired(
                         "Missing flow fields in JSON: ${body.take(400)}"
                     )
@@ -896,10 +935,11 @@ object UnicomClient : CarrierRepository {
                 for (entry in details) {
                     val obj = entry.obj
                     val flowType = obj.optString("flowType", "").trim()
-                    val total = obj.optDouble("total", 0.0).coerceAtLeast(0.0)
-                    val used = obj.optDouble("use", 0.0).coerceAtLeast(0.0)
+                    val itemUnit = obj.optString("unit", "").trim().ifBlank { entry.wrapperUnit }
+                    val total = parseUnicomMetricMb(obj, "total", 0.0, itemUnit).coerceAtLeast(0.0)
+                    val used = parseUnicomMetricMb(obj, "use", 0.0, itemUnit).coerceAtLeast(0.0)
                     val rawRemain = if (obj.has("remain") && !obj.isNull("remain")) {
-                        obj.optDouble("remain", -1.0)
+                        parseUnicomMetricMb(obj, "remain", -1.0, itemUnit)
                     } else {
                         -1.0
                     }
@@ -912,14 +952,14 @@ object UnicomClient : CarrierRepository {
                     var carryRemain = -1.0
                     var carryTotal = -1.0
                     if (obj.has("beforeUse") || obj.has("beforeTotal") || obj.has("beforeRemain")) {
-                        val bTotal = obj.optDouble("beforeTotal", 0.0).coerceAtLeast(0.0)
-                        val bUsed = obj.optDouble("beforeUse", 0.0).coerceAtLeast(0.0)
+                        val bTotal = parseUnicomMetricMb(obj, "beforeTotal", 0.0, itemUnit).coerceAtLeast(0.0)
+                        val bUsed = parseUnicomMetricMb(obj, "beforeUse", 0.0, itemUnit).coerceAtLeast(0.0)
                         val bRemainRaw = if (obj.has("beforeRemain") && !obj.isNull("beforeRemain")) {
-                            obj.optDouble("beforeRemain", -1.0)
+                            parseUnicomMetricMb(obj, "beforeRemain", -1.0, itemUnit)
                         } else {
                             -1.0
                         }
-                        if (bTotal > 0.0 || bUsed > 0.0 || bRemainRaw >= 0.0) {
+                        if (bTotal > 0.0 || bUsed > 0.0 || bRemainRaw > 0.0) {
                             carryTotal = if (bTotal > 0.0) bTotal else (bUsed + bRemainRaw.coerceAtLeast(0.0))
                             carryUsed = bUsed
                             carryRemain = if (bRemainRaw >= 0.0) bRemainRaw else (carryTotal - bUsed).coerceAtLeast(0.0)
@@ -937,7 +977,7 @@ object UnicomClient : CarrierRepository {
                                 total > 0.0 -> (total - used).coerceAtLeast(0.0)
                                 else -> -1.0
                             }
-                            if (voiceRem >= 0.0) {
+                            if (voiceRem in 0.0..99_998.9) {
                                 if (isTw) {
                                     twVoiceRemain = if (twVoiceRemain < 0.0) voiceRem else twVoiceRemain + voiceRem
                                 } else {
@@ -948,7 +988,8 @@ object UnicomClient : CarrierRepository {
                         continue
                     }
 
-                    val isUnlimited = total == 0.0
+                    val isUnlimited = !isTw && !isRzb &&
+                        (total == 0.0 || FlowCalculator.isNumericUnlimitedTrafficSentinel(total, rawRemain))
                     val isDirectionalTitle = baseTitle.contains("定向") ||
                         baseTitle.contains("专享免费") ||
                         baseTitle.contains("专属流量") ||
@@ -1006,7 +1047,9 @@ object UnicomClient : CarrierRepository {
                         }
                     } else {
                         val remain = if (rawRemain >= 0.0) rawRemain else (total - used).coerceAtLeast(0.0)
-                        limitedTotalQuotaMb += total
+                        if (baseCategory != BucketCategory.OUT_OF_PLAN) {
+                            limitedTotalQuotaMb += total
+                        }
                         limitedTotalUsedMb += used
                         limitedTotalRemainMb += remain
 
@@ -1014,6 +1057,10 @@ object UnicomClient : CarrierRepository {
                             BucketCategory.DOMESTIC -> {
                                 domesticUsedMb += used
                                 domesticRemainMb += remain
+                            }
+                            BucketCategory.OUT_OF_PLAN,
+                            BucketCategory.DAILY_RENT -> {
+                                domesticUsedMb += used
                             }
                             BucketCategory.DIRECT -> {
                                 directUsedMb += used
@@ -1218,16 +1265,43 @@ object UnicomClient : CarrierRepository {
         )
     }
 
+    private fun parseUnicomMetricMb(obj: JSONObject, key: String, fallback: Double, unitHint: String): Double {
+        if (!obj.has(key) || obj.isNull(key)) return fallback
+        val raw = obj.opt(key)?.toString()?.trim().orEmpty()
+        if (raw.isEmpty() || raw.equals("null", ignoreCase = true) || raw == "--") return fallback
+        val num = Regex("[-+]?\\d+(?:\\.\\d+)?").find(raw)?.value?.toDoubleOrNull() ?: return fallback
+        val upper = raw.uppercase(Locale.ROOT)
+        val hint = unitHint.trim().uppercase(Locale.ROOT)
+        return when {
+            upper.contains("TB") || hint.contains("TB") || hint == "T" -> num * 1024.0 * 1024.0
+            upper.contains("GB") || upper.endsWith("G") || hint.contains("GB") || hint == "G" -> num * 1024.0
+            upper.contains("KB") || upper.endsWith("K") || hint.contains("KB") || hint == "K" -> num / 1024.0
+            else -> num
+        }
+    }
+
     private fun parseSharedCards(obj: JSONObject): List<SharedCardUsage> {
         val arr = obj.optJSONArray("viceCardlist")
             ?: obj.optJSONArray("viceCardList")
+            ?: obj.optJSONArray("shareList")
             ?: return emptyList()
         if (arr.length() == 0) return emptyList()
+        var anyExplicitRole = false
+        for (i in 0 until arr.length()) {
+            val c = arr.optJSONObject(i) ?: continue
+            val mc = c.optString("mainCard", "").trim()
+            val ct = c.optString("cardType", "").trim()
+            if (mc.isNotEmpty() || ct.isNotEmpty()) {
+                anyExplicitRole = true
+                break
+            }
+        }
         return buildList(arr.length()) {
             for (i in 0 until arr.length()) {
                 val card = arr.optJSONObject(i) ?: continue
-                val usedMb = card.optDouble("use", -1.0)
-                    .let { if (it >= 0.0) it else card.optDouble("used", 0.0) }
+                val cardUnit = card.optString("unit", "").trim()
+                val usedMb = parseUnicomMetricMb(card, "use", -1.0, cardUnit)
+                    .let { if (it >= 0.0) it else parseUnicomMetricMb(card, "used", 0.0, cardUnit) }
                     .coerceAtLeast(0.0)
                 val rawPhone = card.optString("usernumber", "")
                     .ifBlank { card.optString("viceCardNum", "") }
@@ -1240,9 +1314,14 @@ object UnicomClient : CarrierRepository {
                 } else {
                     rawPhone
                 }
-                val isMain = card.optString("mainCard", "") == "1" ||
-                    card.optString("cardType", "").contains("主") ||
-                    i == 0
+                val mainCardFlag = card.optString("mainCard", "").trim()
+                val cardType = card.optString("cardType", "").trim()
+                val isMain = when {
+                    mainCardFlag == "1" || cardType.contains("主") -> true
+                    mainCardFlag == "0" || cardType.contains("副") -> false
+                    !anyExplicitRole -> i == 0
+                    else -> false
+                }
                 val label = when {
                     masked.startsWith("主卡") || masked.startsWith("副卡") -> masked
                     isMain -> "主卡$masked"
@@ -1559,428 +1638,61 @@ object UnicomClient : CarrierRepository {
         return if (match.groupValues[2].equals("G", ignoreCase = true)) num * 1000.0 else num
     }
 
-    internal fun parseOnlineRecordJson(body: String): Result<OnlineRecordReport> {
-        val trimmed = body.trim()
-        if (trimmed == "999999" || trimmed == "\"999999\"") {
-            return Result.failure(IllegalStateException("AUTH_999999"))
-        }
-        if (trimmed.isEmpty() || trimmed.startsWith("<")) {
-            return Result.failure(IllegalStateException("NON_JSON"))
-        }
-        val json = runCatching { JSONObject(trimmed) }.getOrNull()
-            ?: return Result.failure(IllegalStateException("NON_JSON"))
-        val code = json.optString("code", "")
-        val data = json.optJSONObject("data")
-        if (code != "0000" || data == null) {
-            val desc = data?.optString("rspdesc", "").orEmpty()
-                .ifBlank { json.optString("desc", "") }
-                .ifBlank { json.optString("msg", "") }
-            return Result.failure(IllegalStateException(desc.ifBlank { "接口返回 code=$code" }))
-        }
-        val arr = data.optJSONArray("onlineRecord") ?: JSONArray()
-        val list = buildList(arr.length()) {
-            for (idx in 0 until arr.length()) {
-                val r = arr.optJSONObject(idx) ?: continue
-                add(
-                    OnlineRecordEntry(
-                        flowType = r.optString("flowType", "未知"),
-                        webSite = r.optString("webSite", "-"),
-                        urlType = r.optString("urlType", ""),
-                        startTime = r.optString("startTime", "")
-                    )
-                )
-            }
-        }
-        return Result.success(
-            OnlineRecordReport(
-                queryTime = data.optString("queryTime", ""),
-                totalCount = data.optInt("onlineRecordNum", list.size),
-                warmTip = data.optString("warmTip", "").replace("<br/>", "\n").replace("<br>", "\n"),
-                records = list
-            )
-        )
+    internal sealed class OnlineRefreshOutcome {
+        data class Success(val mergedCookie: String, val rotatedToken: String?) : OnlineRefreshOutcome()
+        data class Failure(val message: String, val authExpired: Boolean) : OnlineRefreshOutcome()
     }
 
-    /**
-     * Queries Unicom Online Records (ported from 1TS u.java/v.java) by date so users can verify
-     * whether specific hosts billed as 免流 or 通用计费, with onLine.htm auto-refresh & dual endpoints.
-     */
+    internal fun buildOnlineParamsInternal(account: CarrierAccount): LinkedHashMap<String, String> =
+        buildOnlineParams(account)
+
+    internal fun canRefreshWithOnlineInternal(params: Map<String, String>): Boolean =
+        canRefreshWithOnline(params)
+
+    internal fun hasAppEcsTokenInternal(rawCookie: String): Boolean =
+        hasAppEcsToken(rawCookie)
+
+    internal fun buildQueryCookieInternal(rawCookie: String): String =
+        buildQueryCookie(rawCookie)
+
+    internal fun refreshCookieOnlineInternal(
+        oldCookie: String,
+        params: Map<String, String>
+    ): OnlineRefreshOutcome {
+        return when (val res = refreshCookieOnline(oldCookie, params)) {
+            is RefreshResult.Success -> OnlineRefreshOutcome.Success(res.mergedCookie, res.rotatedToken)
+            is RefreshResult.Failure -> OnlineRefreshOutcome.Failure(res.message, res.authExpired)
+        }
+    }
+
+    internal fun parseOnlineRecordJson(body: String): Result<OnlineRecordReport> =
+        UnicomExtrasClient.parseOnlineRecordJson(body)
+
     suspend fun queryOnlineRecords(
         account: CarrierAccount,
         year: Int,
         month: Int,
         day: Int,
         onCredentialsRefreshed: (cookie: String, rotatedToken: String?) -> Unit = { _, _ -> }
-    ): Result<OnlineRecordReport> = withContext(Dispatchers.IO) {
-        MultiCarrierRepository.withAccountLock(account.id) {
-            val effectiveAccount = MultiCarrierRepository.resolveEffectiveAccount(account)
-            var workingCookie = effectiveAccount.cookie.trim()
-            var workingToken: String? = null
-            var cookieWasRefreshed = false
-            val (yearStr, monthStr, dayStr) = formatOnlineRecordDateParts(year, month, day)
-            val onlineParams = buildOnlineParams(effectiveAccount)
-            val canRefresh = canRefreshWithOnline(onlineParams)
+    ): Result<OnlineRecordReport> =
+        UnicomExtrasClient.queryOnlineRecords(account, year, month, day, onCredentialsRefreshed)
 
-            if (workingCookie.isBlank() && !canRefresh) {
-                return@withAccountLock Result.failure(IllegalStateException("缺少联通 Cookie，无法查询上网记录"))
-            }
-
-            if (workingCookie.isBlank() && canRefresh) {
-                val refreshRes = refreshCookieOnline("", onlineParams)
-                if (refreshRes is RefreshResult.Success) {
-                    workingCookie = refreshRes.mergedCookie
-                    workingToken = refreshRes.rotatedToken?.takeIf { it.isNotBlank() }
-                    cookieWasRefreshed = true
-                    MultiCarrierRepository.recordCredentialRotation(
-                        accountId = account.id,
-                        previousCookie = effectiveAccount.cookie,
-                        updatedCookie = workingCookie,
-                        previousToken = effectiveAccount.token,
-                        updatedToken = workingToken
-                    )
-                    onCredentialsRefreshed(workingCookie, workingToken)
-                } else if (refreshRes is RefreshResult.Failure) {
-                    return@withAccountLock Result.failure(IllegalStateException("Cookie 刷新失败：${refreshRes.message}"))
-                }
-            }
-
-            val isWebHall = !hasAppEcsToken(workingCookie) && !canRefresh
-            val candidateUrls = if (isWebHall) {
-                listOf(
-                    "https://mxx.client.10010.com/servicequerybusiness/query/getOnlineRecordList" to true,
-                    "https://m.client.10010.com/servicequerybusiness/query/getOnlineRecordList" to false,
-                    "https://m.client.10010.com$ONLINE_RECORD_PATH" to false
-                )
-            } else {
-                listOf(
-                    "https://m.client.10010.com$ONLINE_RECORD_PATH" to false,
-                    "https://m.client.10010.com/servicequerybusiness/query/getOnlineRecordList" to false
-                )
-            }
-
-            var specificError: String? = null
-            var sawBusy = false
-            var refreshedOnce = false
-
-            suspend fun runPass(cookieForPass: String): Pair<OnlineRecordReport?, Boolean> {
-                val queryCookie = if (!isWebHall) {
-                    buildQueryCookie(cookieForPass).ifBlank { cookieForPass }
-                } else {
-                    cookieForPass
-                }
-                var sawAuthExpired = false
-                for ((url, useWt) in candidateUrls) {
-                    var hitBusy = false
-                    val form = FormBody.Builder()
-                        .add("duanlianjieabc", "")
-                        .add("channelCode", "")
-                        .add("serviceType", "")
-                        .add("saleChannel", "")
-                        .add("externalSources", "")
-                        .add("contactCode", "")
-                        .add("month", monthStr)
-                        .add("day", dayStr)
-                        .add("year", yearStr)
-                        .add("target_mobile", "")
-                        .apply { if (useWt) add("version", "WT") }
-                        .build()
-                    val req = Request.Builder()
-                        .url(url)
-                        .post(form)
-                        .header("Cookie", queryCookie)
-                        .header("User-Agent", if (useWt) WEB_DESKTOP_UA else CarrierAuthService.unicomAndroidUa())
-                        .header("Origin", if (useWt) WT_ORIGIN else "https://img.client.10010.com")
-                        .header("Referer", if (useWt) WT_FLOW_REFERER else "https://img.client.10010.com/")
-                        .header("Accept", "application/json, text/plain, */*")
-                        .build()
-                    val outcome = runCatching {
-                        onlineRecordHttpClient.newCall(req).execute().use { resp ->
-                            val finalUrl = resp.request.url.toString()
-                            val body = resp.body?.string().orEmpty().trim()
-                            if (finalUrl.contains("busy", ignoreCase = true) || body.contains("busy", ignoreCase = true)) {
-                                sawBusy = true
-                                hitBusy = true
-                                return@runCatching null
-                            }
-                            if (resp.code == 401 || resp.code == 403) {
-                                sawAuthExpired = true
-                                return@runCatching null
-                            }
-                            if (!resp.isSuccessful) {
-                                if (resp.code != 404 && specificError == null) {
-                                    specificError = "HTTP ${resp.code}"
-                                }
-                                return@runCatching null
-                            }
-                            val parsed = parseOnlineRecordJson(body)
-                            parsed.getOrElse { err ->
-                                val msg = err.message.orEmpty()
-                                when (msg) {
-                                    "AUTH_999999" -> sawAuthExpired = true
-                                    "NON_JSON" -> if (specificError == null) specificError = "接口返回非 JSON 响应"
-                                    else -> if (specificError == null) specificError = msg
-                                }
-                                null
-                            }
-                        }
-                    }.getOrNull()
-                    if (outcome != null) {
-                        return outcome to false
-                    }
-                    if (hitBusy) {
-                        break
-                    }
-                }
-                return null to sawAuthExpired
-            }
-
-            val (firstReport, needRefresh) = runPass(workingCookie)
-            if (firstReport != null) {
-                return@withAccountLock Result.success(
-                    firstReport.copy(
-                        updatedCookie = if (cookieWasRefreshed) workingCookie else null,
-                        updatedToken = if (cookieWasRefreshed) workingToken else null
-                    )
-                )
-            }
-            if (needRefresh && canRefresh && !refreshedOnce) {
-                refreshedOnce = true
-                val refreshRes = refreshCookieOnline(workingCookie, onlineParams)
-                if (refreshRes is RefreshResult.Success) {
-                    workingCookie = refreshRes.mergedCookie
-                    workingToken = refreshRes.rotatedToken?.takeIf { it.isNotBlank() }
-                    cookieWasRefreshed = true
-                    MultiCarrierRepository.recordCredentialRotation(
-                        accountId = account.id,
-                        previousCookie = effectiveAccount.cookie,
-                        updatedCookie = workingCookie,
-                        previousToken = effectiveAccount.token,
-                        updatedToken = workingToken
-                    )
-                    onCredentialsRefreshed(workingCookie, workingToken)
-                    delay(150L)
-                    val (retryReport, _) = runPass(workingCookie)
-                    if (retryReport != null) {
-                        return@withAccountLock Result.success(
-                            retryReport.copy(
-                                updatedCookie = workingCookie,
-                                updatedToken = workingToken
-                            )
-                        )
-                    }
-                }
-            }
-
-            val finalMsg = when {
-                sawBusy && specificError == null -> "联通上网详单接口夜间繁忙或维护中，请稍后再试"
-                specificError != null -> specificError!!
-                else -> "未能获取上网记录（请确认该号码已开启详单权限）"
-            }
-            Result.failure(IllegalStateException(finalMsg))
-        }
-    }
-
-    private const val DAILY_SIGN_URL = "https://act.10010.com/SigninApp/signin/daySign"
-
-    internal fun parseDailySignResponse(httpCode: Int, body: String): Result<String> {
-        if (httpCode == 401 || httpCode == 403) {
-            return Result.failure(IllegalStateException("AUTH_EXPIRED"))
-        }
-        if (httpCode !in 200..299) {
-            return Result.failure(IllegalStateException("签到接口 HTTP $httpCode"))
-        }
-        val trimmed = body.trim()
-        if (trimmed == "999999" || trimmed == "\"999999\"") {
-            return Result.failure(IllegalStateException("AUTH_EXPIRED"))
-        }
-        val json = runCatching { JSONObject(trimmed) }.getOrNull()
-        if (json != null) {
-            val status = json.optString("status", "")
-                .ifBlank { json.optString("code", "") }
-                .trim()
-            val msg = json.optString("msg", "")
-                .ifBlank { json.optString("desc", "") }
-                .ifBlank { json.optString("message", "") }
-                .trim()
-            val prize = json.optJSONObject("data")?.optString("prizeName", "")
-                ?.ifBlank { json.optJSONObject("data")?.optString("signText", "") }
-                .orEmpty()
-                .trim()
-            if (status == "0000" || status == "0" ||
-                msg.contains("已签") || msg.contains("签到成功") || msg.contains("成功")
-            ) {
-                val label = when {
-                    prize.isNotBlank() -> "签到成功：$prize"
-                    msg.contains("已签") -> "今日已签到"
-                    msg.isNotBlank() -> msg
-                    else -> "签到成功"
-                }
-                return Result.success(label)
-            }
-            if (status in setOf("0002", "9999", "999999") ||
-                msg.contains("登录") || msg.contains("失效") || msg.contains("未登录")
-            ) {
-                return Result.failure(IllegalStateException("AUTH_EXPIRED"))
-            }
-            return Result.failure(IllegalStateException(msg.ifBlank { "签到失败 ($status)" }))
-        }
-        if (trimmed.contains("已签")) return Result.success("今日已签到")
-        if (trimmed.contains("成功")) return Result.success("签到成功")
-        if (trimmed.contains("登录")) return Result.failure(IllegalStateException("AUTH_EXPIRED"))
-        return Result.failure(IllegalStateException("签到返回异常响应"))
-    }
+    internal fun parseDailySignResponse(httpCode: Int, body: String): Result<String> =
+        UnicomExtrasClient.parseDailySignResponse(httpCode, body)
 
     suspend fun performDailySignIn(account: CarrierAccount): Result<Pair<String, Pair<String?, String?>>> =
-        withContext(Dispatchers.IO) {
-            MultiCarrierRepository.withAccountLock(account.id) {
-                val effective = MultiCarrierRepository.resolveEffectiveAccount(account)
-                var workingCookie = effective.cookie.trim()
-                var rotatedToken: String? = null
-                var cookieChanged = false
-                val onlineParams = buildOnlineParams(effective)
-                val canRefresh = canRefreshWithOnline(onlineParams)
+        UnicomExtrasClient.performDailySignIn(account)
 
-                if (workingCookie.isBlank() && canRefresh) {
-                    val res = refreshCookieOnline("", onlineParams)
-                    if (res is RefreshResult.Success) {
-                        workingCookie = res.mergedCookie
-                        rotatedToken = res.rotatedToken?.takeIf { it.isNotBlank() }
-                        cookieChanged = true
-                    } else if (res is RefreshResult.Failure) {
-                        return@withAccountLock Result.failure(IllegalStateException("联通签到失败：${res.message}"))
-                    }
-                }
-                if (workingCookie.isBlank()) {
-                    return@withAccountLock Result.failure(IllegalStateException("缺少联通登录凭证，无法签到"))
-                }
+    fun formatOnlineRecordDateParts(year: Int, month: Int, day: Int): Triple<String, String, String> =
+        UnicomExtrasClient.formatOnlineRecordDateParts(year, month, day)
 
-                fun attemptSign(cookieForCall: String): Result<String> {
-                    val queryCookie = buildQueryCookie(cookieForCall).ifBlank { cookieForCall }
-                    val req = Request.Builder()
-                        .url(DAILY_SIGN_URL)
-                        .post(FormBody.Builder().build())
-                        .header("Cookie", queryCookie)
-                        .header("User-Agent", CarrierAuthService.unicomAndroidUa())
-                        .header("Origin", "https://act.10010.com")
-                        .header("Referer", "https://img.client.10010.com/qiandao/index.html")
-                        .header("Accept", "application/json, text/plain, */*")
-                        .build()
-                    return quickMetaHttpClient.newCall(req).execute().use { resp ->
-                        parseDailySignResponse(resp.code, resp.body?.string().orEmpty())
-                    }
-                }
-
-                var outcome = runCatching { attemptSign(workingCookie) }.getOrElse { Result.failure(it) }
-                if (outcome.exceptionOrNull()?.message == "AUTH_EXPIRED" && canRefresh) {
-                    val res = refreshCookieOnline(workingCookie, onlineParams)
-                    if (res is RefreshResult.Success) {
-                        workingCookie = res.mergedCookie
-                        rotatedToken = res.rotatedToken?.takeIf { it.isNotBlank() }
-                        cookieChanged = true
-                        outcome = runCatching { attemptSign(workingCookie) }.getOrElse { Result.failure(it) }
-                    }
-                }
-                outcome.map { msg ->
-                    val updatedCookie = if (cookieChanged) workingCookie else null
-                    if (updatedCookie != null || rotatedToken != null) {
-                        MultiCarrierRepository.recordCredentialRotation(
-                            accountId = account.id,
-                            previousCookie = effective.cookie,
-                            updatedCookie = updatedCookie,
-                            previousToken = effective.token,
-                            updatedToken = rotatedToken
-                        )
-                    }
-                    msg to (updatedCookie to rotatedToken)
-                }.recoverCatching { err ->
-                    val clean = if (err.message == "AUTH_EXPIRED") "联通登录态已过期，请先刷新/重登后再签到" else (err.message ?: "签到失败")
-                    throw IllegalStateException(clean)
-                }
-            }
-        }
-
-    fun formatOnlineRecordDateParts(year: Int, month: Int, day: Int): Triple<String, String, String> {
-        val y = String.format(Locale.US, "%04d", year.coerceIn(2000, 2099))
-        val m = String.format(Locale.US, "%02d", month.coerceIn(1, 12))
-        val d = String.format(Locale.US, "%02d", day.coerceIn(1, 31))
-        return Triple(y, m, d)
-    }
-
-    private val IPV4_LITERAL_REGEX = Regex("""^\d{1,3}(?:\.\d{1,3}){3}$""")
-    private val PORT_SUFFIX_REGEX = Regex(""":\d+$""")
-
-    fun isExemptRecordFlowType(flowType: String): Boolean {
-        return flowType.contains("免") || flowType.contains("定向") || flowType.contains("专属")
-    }
-
-    private fun isValidIpv4Literal(candidate: String): Boolean {
-        if (!IPV4_LITERAL_REGEX.matches(candidate)) return false
-        return candidate.split('.').all { part ->
-            val n = part.toIntOrNull()
-            n != null && n in 0..255
-        }
-    }
-
-    private fun extractCleanRecordTarget(rawWebSite: String): String? {
-        val trimmed = rawWebSite.trim()
-        if (trimmed.isEmpty() || trimmed == "-") return null
-        val ipCandidate = trimmed
-            .substringAfter("://", trimmed)
-            .substringBefore('/')
-            .substringBefore('?')
-            .substringBefore('#')
-            .let { PORT_SUFFIX_REGEX.replace(it, "") }
-            .trim('.')
-            .trim()
-        if (isValidIpv4Literal(ipCandidate)) {
-            return ipCandidate
-        }
-        val normalized = trimmed
-            .replace('(', ' ')
-            .replace(')', ' ')
-            .replace('（', ' ')
-            .replace('）', ' ')
-        return HostBatchParser.parseHosts(normalized, maxHosts = 1).firstOrNull()
-    }
+    fun isExemptRecordFlowType(flowType: String): Boolean =
+        UnicomExtrasClient.isExemptRecordFlowType(flowType)
 
     fun buildClashAntiLeakRules(
         records: List<OnlineRecordEntry>,
         targetPolicy: String = "PROXY"
-    ): String {
-        val counts = LinkedHashMap<String, Int>()
-        for (rec in records) {
-            if (isExemptRecordFlowType(rec.flowType)) continue
-            val target = extractCleanRecordTarget(rec.webSite) ?: continue
-            counts[target] = (counts[target] ?: 0) + 1
-        }
-        if (counts.isEmpty()) return ""
-        val domainSet = counts.keys.filterNot { isValidIpv4Literal(it) }.toSet()
-        val prunedCounts = LinkedHashMap<String, Int>()
-        for ((target, count) in counts) {
-            if (isValidIpv4Literal(target)) {
-                prunedCounts[target] = (prunedCounts[target] ?: 0) + count
-            } else {
-                val canonical = domainSet
-                    .filter { anc -> target == anc || target.endsWith(".$anc") }
-                    .minByOrNull { it.length }
-                    ?: target
-                prunedCounts[canonical] = (prunedCounts[canonical] ?: 0) + count
-            }
-        }
-        val ordered = prunedCounts.entries
-            .sortedByDescending { it.value }
-            .map { it.key }
-        return buildString {
-            appendLine("# 2TS 联通跳点计费域名防漏规则 (共 ${ordered.size} 条)")
-            ordered.forEach { host ->
-                if (isValidIpv4Literal(host)) {
-                    appendLine("IP-CIDR,$host/32,$targetPolicy,no-resolve")
-                } else {
-                    appendLine("DOMAIN-SUFFIX,$host,$targetPolicy")
-                }
-            }
-        }.trim()
-    }
+    ): String = UnicomExtrasClient.buildClashAntiLeakRules(records, targetPolicy)
 
     private fun formatMb(mb: Double): String {
         return if (mb >= 1024.0) {
