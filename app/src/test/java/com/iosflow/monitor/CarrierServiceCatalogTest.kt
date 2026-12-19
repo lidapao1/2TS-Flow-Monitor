@@ -9,7 +9,10 @@ import com.iosflow.monitor.model.MonitorSettings
 import com.iosflow.monitor.network.CarrierServiceCatalog
 import com.iosflow.monitor.network.CarrierServiceCatalog.NativeToolAction
 import com.iosflow.monitor.network.HostProbeEngine
+import com.iosflow.monitor.network.NetworkEnvInspector
 import com.iosflow.monitor.network.SpeedBenchmarkEngine
+import com.iosflow.monitor.network.ThroughputSlice
+import com.iosflow.monitor.network.UploadAckEvent
 import com.iosflow.monitor.network.UnicomClient
 import com.iosflow.monitor.service.OverlayNotificationCoordinator
 import com.iosflow.monitor.service.StatusBarIconRenderer
@@ -247,6 +250,201 @@ class CarrierServiceCatalogTest {
             warmupBytes = 0L
         )
         assertTrue("Expected ~167.77 Mbps, got $shortMbps", shortMbps in 165.0..170.0)
+
+        // Ookla P30..P90 trimmed plateau excludes slow-start ramp (bottom 30%) & OS socket buffer spike (top 10%)
+        fun sliceOfMbps(mbpsVal: Double): ThroughputSlice {
+            val durNs = 100_000_000L // 100 ms
+            val bytes = ((mbpsVal * 1_000_000.0 * 0.1) / 8.0).toLong()
+            return ThroughputSlice(durationNs = durNs, bytes = bytes)
+        }
+        val rampAndPlateauSlices = listOf(
+            sliceOfMbps(35.0),   // slow-start #1 (trimmed)
+            sliceOfMbps(110.0),  // slow-start #2 (trimmed)
+            sliceOfMbps(240.0),  // slow-start #3 (trimmed)
+            sliceOfMbps(490.0),  // steady plateau
+            sliceOfMbps(500.0),  // steady plateau
+            sliceOfMbps(505.0),  // steady plateau
+            sliceOfMbps(495.0),  // steady plateau
+            sliceOfMbps(510.0),  // steady plateau
+            sliceOfMbps(500.0),  // steady plateau
+            sliceOfMbps(940.0)   // OS buffer glitch spike (trimmed)
+        )
+        val ooklaMbps = SpeedBenchmarkEngine.computeOoklaPlateauMbps(rampAndPlateauSlices)
+        assertTrue("Expected ~500 Mbps steady plateau, got $ooklaMbps", ooklaMbps in 492.0..508.0)
+        val peakP90 = SpeedBenchmarkEngine.computeSustainedPeakMbps(rampAndPlateauSlices, ooklaMbps)
+        assertTrue("Expected sustained P90 peak ~510 Mbps (not 940 buffer glitch!), got $peakP90", peakP90 in 500.0..520.0)
+
+        // Upload multi-server striping picks top-2 fast nodes within 45% of fastest and drops slow nodes
+        val stripedPlan = SpeedBenchmarkEngine.buildUploadStreamPlan(
+            scoredAlive = listOf(
+                "http://nj-5g.example/upload" to 92.0,
+                "http://nuaa.example/empty.php" to 88.0,
+                "http://slow.example/upload" to 18.0
+            ),
+            streamCount = 8,
+            fallbackUrl = "https://fallback.example/__up"
+        )
+        assertEquals(8, stripedPlan.size)
+        assertEquals(4, stripedPlan.count { it == "http://nj-5g.example/upload" })
+        assertEquals(4, stripedPlan.count { it == "http://nuaa.example/empty.php" })
+        assertEquals(0, stripedPlan.count { it == "http://slow.example/upload" })
+
+        // Wire TX double-count guard: preserves true 92 Mbps when app wrote ahead into local buffer,
+        // and cuts 2x VPN double-counting back to real 92 Mbps
+        assertEquals(
+            92.0,
+            SpeedBenchmarkEngine.guardWireUploadMbps(
+                wireMbps = 92.0,
+                totalWireNetBytes = 80L * 1024 * 1024,
+                appWrittenBytes = 95L * 1024 * 1024
+            ),
+            0.01
+        )
+        val guardedDouble = SpeedBenchmarkEngine.guardWireUploadMbps(
+            wireMbps = 184.0,
+            totalWireNetBytes = 160L * 1024 * 1024,
+            appWrittenBytes = 80L * 1024 * 1024
+        )
+        assertEquals(92.0, guardedDouble, 0.5)
+    }
+
+    @Test
+    fun computeConfirmedUploadMbps_accuratelyScoresSlowNormalFastAndEmptyStreams() {
+        // 1. Empty ACK list returns 0.0 Mbps
+        assertEquals(
+            0.0,
+            SpeedBenchmarkEngine.computeConfirmedUploadMbps(
+                events = emptyList(),
+                phaseStartNs = 1_000_000_000L
+            ),
+            0.0001
+        )
+
+        // Helper to generate realistic chronological HTTP 2xx ACK events across piecewise rate segments
+        fun buildAckStream(
+            phaseStartNs: Long,
+            workerCount: Int,
+            segments: List<Triple<Double, Double, Long>> // (durationSec, aggregateMbps, chunkBytes)
+        ): List<UploadAckEvent> {
+            val out = ArrayList<UploadAckEvent>()
+            var cursorSec = 0.0
+            var cumBytes = 0L
+            for ((segDurSec, aggMbps, chunkBytes) in segments) {
+                val bytesPerSec = (aggMbps * 1_000_000.0) / 8.0
+                val intervalSec = chunkBytes / bytesPerSec
+                val singleWorkerChunkSec = intervalSec * workerCount
+                val segEndSec = cursorSec + segDurSec
+                var t = cursorSec + intervalSec
+                while (t <= segEndSec + 1e-9) {
+                    val endNs = phaseStartNs + (t * 1_000_000_000.0).toLong()
+                    val startNs = (endNs - (singleWorkerChunkSec * 1_000_000_000.0).toLong())
+                        .coerceAtLeast(phaseStartNs)
+                    cumBytes += chunkBytes
+                    out += UploadAckEvent(
+                        startNs = startNs,
+                        endNs = endNs,
+                        bytes = chunkBytes,
+                        cumBytes = cumBytes
+                    )
+                    t += intervalSec
+                }
+                cursorSec = segEndSec
+            }
+            return out
+        }
+
+        // 2a. Slow 4 Mbps link with few confirmed chunks (fallback total-span path, zero buffer inflation)
+        val sparsePhaseStartNs = 5_000_000_000L
+        val chunk256K = 262_144L
+        val chunkDurNsAt4Mbps = 524_288_000L // 262,144 * 8 / 4e6 = 0.524288s
+        val sparseSlowEvents = listOf(
+            UploadAckEvent(
+                startNs = sparsePhaseStartNs,
+                endNs = sparsePhaseStartNs + chunkDurNsAt4Mbps,
+                bytes = chunk256K,
+                cumBytes = chunk256K
+            ),
+            UploadAckEvent(
+                startNs = sparsePhaseStartNs + chunkDurNsAt4Mbps,
+                endNs = sparsePhaseStartNs + chunkDurNsAt4Mbps * 2L,
+                bytes = chunk256K,
+                cumBytes = chunk256K * 2L
+            ),
+            UploadAckEvent(
+                startNs = sparsePhaseStartNs + chunkDurNsAt4Mbps * 2L,
+                endNs = sparsePhaseStartNs + chunkDurNsAt4Mbps * 3L,
+                bytes = chunk256K,
+                cumBytes = chunk256K * 3L
+            )
+        )
+        val sparseSlowMbps = SpeedBenchmarkEngine.computeConfirmedUploadMbps(
+            events = sparseSlowEvents,
+            phaseStartNs = sparsePhaseStartNs
+        )
+        assertTrue(
+            "Expected ~4.0 Mbps on sparse slow link without buffer inflation, got $sparseSlowMbps",
+            sparseSlowMbps in 3.8..4.2
+        )
+
+        // 2b. Slow 4 Mbps sustained link over 6s (2 workers x 128 KiB chunks)
+        val slowStartNs = 10_000_000_000L
+        val slowEvents = buildAckStream(
+            phaseStartNs = slowStartNs,
+            workerCount = 2,
+            segments = listOf(Triple(6.2, 4.0, 131_072L))
+        )
+        val slowMbps = SpeedBenchmarkEngine.computeConfirmedUploadMbps(
+            events = slowEvents,
+            phaseStartNs = slowStartNs
+        )
+        assertTrue(
+            "Expected ~4.0 Mbps on sustained slow link, got $slowMbps",
+            slowMbps in 3.8..4.2
+        )
+
+        // 3. Normal 50 Mbps link (steady post-anchor rate ~50 Mbps)
+        val normalStartNs = 20_000_000_000L
+        val normalEvents = buildAckStream(
+            phaseStartNs = normalStartNs,
+            workerCount = 4,
+            segments = listOf(Triple(8.0, 50.0, 1_048_576L))
+        )
+        val normalMbps = SpeedBenchmarkEngine.computeConfirmedUploadMbps(
+            events = normalEvents,
+            phaseStartNs = normalStartNs
+        )
+        assertTrue(
+            "Expected ~50.0 Mbps on steady normal link, got $normalMbps",
+            normalMbps in 48.0..52.0
+        )
+
+        // 4. Fast 300 Mbps link with TCP slow-start ramp (trims slow start, reports ~300 Mbps)
+        val fastStartNs = 30_000_000_000L
+        val fastEvents = buildAckStream(
+            phaseStartNs = fastStartNs,
+            workerCount = 6,
+            segments = listOf(
+                Triple(1.2, 100.0, 1_048_576L), // Pre-anchor slow start (excluded by 1.2s anchor)
+                Triple(0.5, 220.0, 2_097_152L), // Post-anchor tail ramp (trimmed by lowest 20%)
+                Triple(6.5, 300.0, 2_097_152L)  // Steady 300 Mbps plateau
+            )
+        )
+        val fastMbps = SpeedBenchmarkEngine.computeConfirmedUploadMbps(
+            events = fastEvents,
+            phaseStartNs = fastStartNs
+        )
+        assertTrue(
+            "Expected ~300.0 Mbps after trimming slow-start ramp, got $fastMbps",
+            fastMbps in 292.0..308.0
+        )
+
+        // Content-Range parser helper check for 416 clamping
+        assertEquals(
+            43_210_000L,
+            SpeedBenchmarkEngine.parseContentRangeTotalLength("bytes 0-262143/43210000")
+        )
+        assertNull(SpeedBenchmarkEngine.parseContentRangeTotalLength("bytes 0-262143/*"))
+        assertNull(SpeedBenchmarkEngine.parseContentRangeTotalLength(null))
     }
 
     @Test
@@ -394,5 +592,22 @@ class CarrierServiceCatalogTest {
                 includePublicFree = true
             )
         )
+        // Transparent proxy (Fake-IP 198.18.0.0/15 & IPv6 ULA) detection & classification
+        assertTrue(NetworkEnvInspector.isFakeIpAddress(java.net.InetAddress.getByName("198.18.1.60")))
+        assertTrue(NetworkEnvInspector.isFakeIpAddress(java.net.InetAddress.getByName("198.19.255.254")))
+        assertTrue(NetworkEnvInspector.isFakeIpAddress(java.net.InetAddress.getByName("fdfe:dcba:9876::1")))
+        assertFalse(NetworkEnvInspector.isFakeIpAddress(java.net.InetAddress.getByName("223.104.146.156")))
+        assertFalse(NetworkEnvInspector.isFakeIpAddress(java.net.InetAddress.getByName("1.1.1.1")))
+        val tproxyCell = NetworkEnvInspector.classify(
+            hasCellular = true,
+            hasWifi = false,
+            hasVpn = false,
+            hasTransparentProxy = true
+        )
+        assertEquals("数据 · 透明代理", tproxyCell.shortBadge)
+        assertTrue(tproxyCell.isSafeCellularVpn)
+        assertFalse(tproxyCell.isDirectCellularWarning)
+        val directCell = NetworkEnvInspector.classify(hasCellular = true, hasWifi = false, hasVpn = false)
+        assertTrue(NetworkEnvInspector.didDropVpnToDirectCellular(tproxyCell, directCell))
     }
 }

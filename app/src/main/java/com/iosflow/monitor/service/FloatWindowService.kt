@@ -49,6 +49,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 
@@ -303,6 +304,22 @@ class FloatWindowService : Service() {
 
         runCatching {
             lastObservedNetEnv = NetworkEnvInspector.inspect(applicationContext)
+            serviceScope.launch {
+                val refined = NetworkEnvInspector.inspectAsync(applicationContext, forceProbe = true)
+                if (refined != lastObservedNetEnv) {
+                    lastObservedNetEnv = refined
+                    withContext(Dispatchers.Main) { renderOverlay() }
+                }
+            }
+            serviceScope.launch {
+                NetworkEnvInspector.envRevision.collect {
+                    val refreshed = NetworkEnvInspector.inspect(applicationContext)
+                    if (refreshed != lastObservedNetEnv) {
+                        lastObservedNetEnv = refreshed
+                        withContext(Dispatchers.Main) { renderOverlay() }
+                    }
+                }
+            }
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             if (cm != null) {
                 val cb = object : ConnectivityManager.NetworkCallback() {
@@ -333,25 +350,27 @@ class FloatWindowService : Service() {
     }
 
     private fun handleNetworkEnvironmentChanged(triggerRefresh: Boolean) {
-        val curr = NetworkEnvInspector.inspect(applicationContext)
-        val prev = lastObservedNetEnv
-        lastObservedNetEnv = curr
-        if (storage.settings.value.vpnDropAlertEnabled &&
-            NetworkEnvInspector.didDropVpnToDirectCellular(prev, curr)
-        ) {
-            val now = System.currentTimeMillis()
-            if (now - lastVpnDropAlertMs >= 15_000L) {
-                lastVpnDropAlertMs = now
-                notificationCoordinator.postVpnDropAlertNotification()
+        serviceScope.launch {
+            val curr = NetworkEnvInspector.inspectAsync(applicationContext, forceProbe = true)
+            val prev = lastObservedNetEnv
+            lastObservedNetEnv = curr
+            if (storage.settings.value.vpnDropAlertEnabled &&
+                NetworkEnvInspector.didDropVpnToDirectCellular(prev, curr)
+            ) {
+                val now = System.currentTimeMillis()
+                if (now - lastVpnDropAlertMs >= 15_000L) {
+                    lastVpnDropAlertMs = now
+                    notificationCoordinator.postVpnDropAlertNotification()
+                }
             }
-        }
-        if (curr != prev) {
-            serviceScope.launch(Dispatchers.Main) {
-                renderOverlay()
+            if (curr != prev) {
+                withContext(Dispatchers.Main) {
+                    renderOverlay()
+                }
             }
-        }
-        if (triggerRefresh) {
-            triggerDebouncedRefresh()
+            if (triggerRefresh) {
+                triggerDebouncedRefresh()
+            }
         }
     }
 

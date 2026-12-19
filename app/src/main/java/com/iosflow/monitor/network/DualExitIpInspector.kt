@@ -1,17 +1,30 @@
 package com.iosflow.monitor.network
 
 import com.iosflow.monitor.data.FlowCalculator
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.NetworkInterface
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.ContinuationInterceptor
+import kotlin.coroutines.resume
 
 data class IpEndpointInfo(
     val ip: String = "",
@@ -74,11 +87,12 @@ object DualExitIpInspector {
     )
 
     private val inspectClient: OkHttpClient
-        get() = HttpClientProvider.derivedClient("dual_ip_inspect_5s") {
-            callTimeout(8, TimeUnit.SECONDS)
-            connectTimeout(5, TimeUnit.SECONDS)
-            readTimeout(5, TimeUnit.SECONDS)
-            writeTimeout(5, TimeUnit.SECONDS)
+        get() = HttpClientProvider.derivedClient("dual_ip_inspect_3s") {
+            callTimeout(3, TimeUnit.SECONDS)
+            connectTimeout(2, TimeUnit.SECONDS)
+            readTimeout(2, TimeUnit.SECONDS)
+            writeTimeout(2, TimeUnit.SECONDS)
+            retryOnConnectionFailure(false)
             cache(null)
         }
 
@@ -130,6 +144,23 @@ object DualExitIpInspector {
         }
     }
 
+    private fun isValidPublicIp(rawIp: String): Boolean {
+        val ip = rawIp.trim()
+        if (ip.isEmpty() || ip.contains('*') || ip.length > 46) return false
+        if (isPrivateOrReservedIp(ip)) return false
+        if (ip.contains(':')) {
+            return ip.length >= 4 && ip.all {
+                it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.'
+            }
+        }
+        val parts = ip.split('.')
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            val n = part.toIntOrNull()
+            n != null && n in 0..255
+        }
+    }
+
     fun classifyVerdict(
         hasVpn: Boolean,
         defaultIp: String,
@@ -154,35 +185,91 @@ object DualExitIpInspector {
         }
     }
 
-    suspend fun inspectAll(inspectCalls: MutableList<Call>): NetworkInspectResult = withContext(Dispatchers.IO) {
-        val domDeferred = async { fetchDomesticExitInfo(inspectCalls) }
-        val ovsDeferred = async { fetchOverseasExitInfo(inspectCalls) }
-        val cfDeferred = async { fetchCloudflareTraceSummary(inspectCalls) }
-        val v6Deferred = async { fetchIpv6Status(inspectCalls) }
-        val latDeferred = async {
-            listOf(
-                async { "国内直连" to measureWarmedHttpRtt("https://connect.rom.miui.com/generate_204", inspectCalls) },
-                async {
-                    "腾讯免流" to measureWarmedHttpRtt(
-                        "https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe",
-                        inspectCalls,
-                        byteZeroOnly = true
-                    )
-                },
-                async { "国际CF" to measureWarmedHttpRtt("https://cp.cloudflare.com/generate_204", inspectCalls) },
-                async { "Google" to measureWarmedHttpRtt("https://www.gstatic.com/generate_204", inspectCalls) }
-            ).map { it.await() }
+    suspend fun inspectAll(inspectCalls: MutableList<Call>): NetworkInspectResult =
+        inspectAllProgressive(inspectCalls) {}
+
+    suspend fun inspectAllProgressive(
+        activeCalls: MutableList<Call>,
+        onUpdate: (NetworkInspectResult) -> Unit
+    ): NetworkInspectResult = inspectAllProgressive(
+        activeCalls = activeCalls,
+        initialState = NetworkInspectResult(isLoading = true),
+        onUpdate = onUpdate
+    )
+
+    suspend fun inspectAllProgressive(
+        activeCalls: MutableList<Call>,
+        initialState: NetworkInspectResult,
+        onUpdate: (NetworkInspectResult) -> Unit
+    ): NetworkInspectResult {
+        val callbackDispatcher = currentCoroutineContext()[ContinuationInterceptor]
+        val stateLock = Any()
+        var current = initialState.copy(isLoading = true, isDeferredCellularGuard = false)
+
+        suspend fun emitUpdate(transform: (NetworkInspectResult) -> NetworkInspectResult) {
+            synchronized(stateLock) {
+                current = transform(current)
+            }
+            if (callbackDispatcher != null) {
+                withContext(callbackDispatcher) {
+                    val latest = synchronized(stateLock) { current }
+                    onUpdate(latest)
+                }
+            } else {
+                val latest = synchronized(stateLock) { current }
+                onUpdate(latest)
+            }
         }
 
-        NetworkInspectResult(
-            isLoading = false,
-            domestic = domDeferred.await(),
-            overseas = ovsDeferred.await(),
-            localIpSummary = detectLocalInterfaceIps(),
-            cfEdgeSummary = cfDeferred.await(),
-            ipv6Summary = v6Deferred.await(),
-            latencyTargets = latDeferred.await()
-        )
+        return withContext(Dispatchers.IO) {
+            val localIps = detectLocalInterfaceIps()
+            emitUpdate { it.copy(localIpSummary = localIps) }
+
+            coroutineScope {
+                launch {
+                    val dom = fetchDomesticExitInfo(activeCalls)
+                    emitUpdate { it.copy(domestic = dom) }
+                }
+                launch {
+                    val ovs = fetchOverseasExitInfo(activeCalls)
+                    emitUpdate { it.copy(overseas = ovs) }
+                }
+                launch {
+                    val cf = fetchCloudflareTraceSummary(activeCalls)
+                    emitUpdate { it.copy(cfEdgeSummary = cf) }
+                }
+                launch {
+                    val v6 = fetchIpv6Status(activeCalls)
+                    emitUpdate { it.copy(ipv6Summary = v6) }
+                }
+
+                val latencySpecs = listOf(
+                    Triple(0, "国内直连", "https://connect.rom.miui.com/generate_204" to false),
+                    Triple(1, "腾讯免流", "https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe" to true),
+                    Triple(2, "国际CF", "https://cp.cloudflare.com/generate_204" to false),
+                    Triple(3, "Google", "https://www.gstatic.com/generate_204" to false)
+                )
+                latencySpecs.forEach { (index, label, targetSpec) ->
+                    launch {
+                        val rtt = measureWarmedHttpRtt(
+                            url = targetSpec.first,
+                            calls = activeCalls,
+                            byteZeroOnly = targetSpec.second
+                        )
+                        emitUpdate { snap ->
+                            val updated = snap.latencyTargets.toMutableList()
+                            if (index in updated.indices) {
+                                updated[index] = label to rtt
+                            }
+                            snap.copy(latencyTargets = updated)
+                        }
+                    }
+                }
+            }
+
+            emitUpdate { it.copy(isLoading = false) }
+            synchronized(stateLock) { current }
+        }
     }
 
     fun detectLocalInterfaceIps(): String {
@@ -210,7 +297,70 @@ object DualExitIpInspector {
         return if (ips.isEmpty()) "未获取到内网 IP" else ips.take(2).joinToString(" / ")
     }
 
-    private fun executeGetString(url: String, calls: MutableList<Call>, byteZeroOnly: Boolean = false): Pair<Int, String>? {
+    private fun hasLocalGlobalIpv6(): Boolean = runCatching {
+        val ifaces = NetworkInterface.getNetworkInterfaces() ?: return false
+        while (ifaces.hasMoreElements()) {
+            val nif = ifaces.nextElement()
+            if (!nif.isUp || nif.isLoopback) continue
+            val addrs = nif.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (addr is Inet6Address &&
+                    !addr.isLoopbackAddress &&
+                    !addr.isLinkLocalAddress &&
+                    !addr.isSiteLocalAddress &&
+                    !addr.isAnyLocalAddress &&
+                    !addr.isMulticastAddress
+                ) {
+                    val bytes = addr.address
+                    if (bytes.size == 16 && (bytes[0].toInt() and 0xFE) != 0xFC) {
+                        return true
+                    }
+                }
+            }
+        }
+        false
+    }.getOrDefault(false)
+
+    private suspend fun <T : Any> raceFirstNonNull(
+        timeoutMs: Long,
+        tasks: List<suspend () -> T?>
+    ): T? {
+        if (tasks.isEmpty()) return null
+        return withTimeoutOrNull(timeoutMs) {
+            val winner = CompletableDeferred<T?>()
+            val remaining = AtomicInteger(tasks.size)
+            coroutineScope {
+                val jobs = tasks.map { task ->
+                    launch {
+                        val res = try {
+                            task()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (res != null) {
+                            winner.complete(res)
+                        } else if (remaining.decrementAndGet() == 0) {
+                            winner.complete(null)
+                        }
+                    }
+                }
+                try {
+                    winner.await()
+                } finally {
+                    jobs.forEach { it.cancel() }
+                }
+            }
+        }
+    }
+
+    private suspend fun executeGetString(
+        url: String,
+        calls: MutableList<Call>,
+        byteZeroOnly: Boolean = false
+    ): Pair<Int, String>? = suspendCancellableCoroutine { cont ->
         val req = Request.Builder()
             .url(url)
             .get()
@@ -221,167 +371,285 @@ object DualExitIpInspector {
             }
             .build()
         val call = inspectClient.newCall(req)
-        calls += call
-        return try {
-            call.execute().use { resp ->
-                resp.code to resp.body?.string().orEmpty().trim()
-            }
-        } catch (_: Exception) {
-            null
-        } finally {
-            calls -= call
+        synchronized(calls) { calls += call }
+        cont.invokeOnCancellation {
+            synchronized(calls) { calls -= call }
+            runCatching { call.cancel() }
         }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                synchronized(calls) { calls -= call }
+                if (cont.isActive) cont.resume(null)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val result = try {
+                    response.use { resp ->
+                        resp.code to resp.body?.string().orEmpty().trim()
+                    }
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    synchronized(calls) { calls -= call }
+                }
+                if (cont.isActive) cont.resume(result)
+            }
+        })
     }
 
-    private fun fetchDomesticExitInfo(calls: MutableList<Call>): IpEndpointInfo {
-        val t0 = System.nanoTime()
-        executeGetString("https://myip.ipip.net/json", calls)?.let { (code, body) ->
-            if (code in 200..299 && body.startsWith("{")) {
-                val rtt = ((System.nanoTime() - t0) / 1_000_000L).toInt()
-                runCatching {
-                    val obj = JSONObject(body)
-                    if (obj.optString("ret") == "ok") {
-                        val data = obj.optJSONObject("data")
-                        val ip = data?.optString("ip", "").orEmpty().trim()
-                        val locArr = data?.optJSONArray("location")
-                        val parts = buildList {
-                            if (locArr != null) {
-                                for (i in 0 until locArr.length()) {
-                                    val s = locArr.optString(i, "").trim()
-                                    if (s.isNotEmpty()) add(s)
-                                }
-                            }
-                        }
-                        if (ip.isNotBlank()) {
-                            val country = parts.firstOrNull().orEmpty()
-                            val isp = if (parts.size >= 4) parts.last() else ""
-                            val geo = parts.drop(1).let { if (isp.isNotBlank() && it.size > 1) it.dropLast(1) else it }
-                                .distinct().joinToString(" ")
-                            val finalGeo = listOf(country, geo).filter { it.isNotBlank() }.distinct().joinToString(" · ")
-                            return IpEndpointInfo(
-                                ip = ip,
-                                location = finalGeo.ifBlank { country },
-                                ispOrAsn = isp,
-                                rttMs = rtt,
-                                isChinaIp = country.contains("中国")
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        val t1 = System.nanoTime()
-        executeGetString("https://r.inews.qq.com/api/ip2city", calls)?.let { (code, body) ->
-            if (code in 200..299 && body.startsWith("{")) {
-                val rtt = ((System.nanoTime() - t1) / 1_000_000L).toInt()
-                runCatching {
-                    val obj = JSONObject(body)
-                    val ip = obj.optString("ip", "").trim()
-                    if (ip.isNotBlank()) {
-                        val country = obj.optString("country", "").trim()
-                        val prov = obj.optString("province", "").trim()
-                        val city = obj.optString("city", "").trim()
-                        val isp = obj.optString("isp", "").trim()
-                        val geo = listOf(country, prov, city).filter { it.isNotBlank() }.distinct().joinToString(" ")
-                        return IpEndpointInfo(
-                            ip = ip,
-                            location = geo,
-                            ispOrAsn = isp,
-                            rttMs = rtt,
-                            isChinaIp = country.contains("中国") || country.equals("China", ignoreCase = true)
-                        )
-                    }
-                }
-            }
-        }
-
-        val t2 = System.nanoTime()
-        executeGetString("https://4.ipw.cn", calls)?.let { (code, body) ->
-            if (code in 200..299 && body.count { it == '.' } == 3) {
-                return IpEndpointInfo(
-                    ip = body,
-                    location = "中国直连",
-                    rttMs = ((System.nanoTime() - t2) / 1_000_000L).toInt(),
-                    isChinaIp = true
-                )
-            }
-        }
-
-        return IpEndpointInfo(error = "国内接口超时")
+    private fun parseBilibiliIpJson(body: String, rttMs: Int): IpEndpointInfo? {
+        if (!body.startsWith("{")) return null
+        return runCatching {
+            val obj = JSONObject(body)
+            if (obj.optInt("code", -1) != 0) return null
+            val data = obj.optJSONObject("data") ?: return null
+            val ip = data.optString("addr", "").trim()
+            if (!isValidPublicIp(ip)) return null
+            val country = data.optString("country", "").trim()
+            val prov = data.optString("province", "").trim()
+            val city = data.optString("city", "").trim()
+            val isp = data.optString("isp", "").trim()
+            val geo = listOf(country, prov, city).filter { it.isNotBlank() }.distinct().joinToString(" ")
+            IpEndpointInfo(
+                ip = ip,
+                location = geo.ifBlank { country },
+                ispOrAsn = isp,
+                rttMs = rttMs,
+                isChinaIp = country.contains("中国") ||
+                    country.equals("China", ignoreCase = true) ||
+                    country.equals("CN", ignoreCase = true)
+            )
+        }.getOrNull()
     }
 
-    private fun fetchOverseasExitInfo(calls: MutableList<Call>): IpEndpointInfo {
-        val t0 = System.nanoTime()
-        executeGetString("https://ipwho.is/?lang=zh-CN", calls)?.let { (code, body) ->
-            if (code in 200..299 && body.startsWith("{")) {
-                val rtt = ((System.nanoTime() - t0) / 1_000_000L).toInt()
-                runCatching {
-                    val obj = JSONObject(body)
-                    val ip = obj.optString("ip", "").trim()
-                    if (obj.optBoolean("success", true) && ip.isNotBlank()) {
-                        val country = obj.optString("country", "").trim()
-                        val region = obj.optString("region", "").trim()
-                        val city = obj.optString("city", "").trim()
-                        val conn = obj.optJSONObject("connection")
-                        val asn = conn?.optInt("asn", 0) ?: 0
-                        val isp = conn?.optString("isp", "").orEmpty()
-                            .ifBlank { conn?.optString("org", "").orEmpty() }
-                            .trim()
-                        val geo = listOf(country, region, city)
-                            .filter { it.isNotBlank() }
-                            .distinct()
-                            .take(3)
-                            .joinToString(" ")
-                        val asnText = buildString {
-                            if (asn > 0) append("AS$asn")
-                            if (isp.isNotBlank()) {
-                                if (isNotEmpty()) append(" ")
-                                append(isp)
-                            }
-                        }
-                        val countryCode = obj.optString("country_code", "").uppercase(Locale.US)
-                        return IpEndpointInfo(
-                            ip = ip,
-                            location = geo,
-                            ispOrAsn = asnText,
-                            rttMs = rtt,
-                            isChinaIp = countryCode == "CN" || country.contains("中国")
-                        )
+    private fun parseIpipNetJson(body: String, rttMs: Int): IpEndpointInfo? {
+        if (!body.startsWith("{")) return null
+        return runCatching {
+            val obj = JSONObject(body)
+            if (obj.optString("ret") != "ok") return null
+            val data = obj.optJSONObject("data") ?: return null
+            val ip = data.optString("ip", "").trim()
+            if (!isValidPublicIp(ip)) return null
+            val locArr = data.optJSONArray("location")
+            val rawSlots = buildList {
+                if (locArr != null) {
+                    for (i in 0 until locArr.length()) {
+                        add(locArr.optString(i, "").trim())
                     }
                 }
             }
-        }
-
-        val t1 = System.nanoTime()
-        executeGetString("https://ipinfo.io/json", calls)?.let { (code, body) ->
-            if (code in 200..299 && body.startsWith("{")) {
-                val rtt = ((System.nanoTime() - t1) / 1_000_000L).toInt()
-                runCatching {
-                    val obj = JSONObject(body)
-                    val ip = obj.optString("ip", "").trim()
-                    if (ip.isNotBlank()) {
-                        val country = obj.optString("country", "").trim()
-                        val region = obj.optString("region", "").trim()
-                        val city = obj.optString("city", "").trim()
-                        val org = obj.optString("org", "").trim()
-                        val geo = listOf(country, region, city).filter { it.isNotBlank() }.distinct().joinToString(" ")
-                        return IpEndpointInfo(
-                            ip = ip,
-                            location = geo,
-                            ispOrAsn = org,
-                            rttMs = rtt,
-                            isChinaIp = country.equals("CN", ignoreCase = true)
-                        )
-                    }
-                }
+            val country = rawSlots.getOrNull(0).orEmpty()
+            val isp = when {
+                rawSlots.size >= 5 -> rawSlots[4]
+                rawSlots.count { it.isNotEmpty() } >= 4 -> rawSlots.lastOrNull { it.isNotEmpty() }.orEmpty()
+                else -> ""
             }
-        }
-
-        return IpEndpointInfo(error = "国外出口不可达")
+            val geoSlots = if (rawSlots.size >= 5) rawSlots.subList(1, 4) else rawSlots.drop(1)
+            val geo = geoSlots.filter { it.isNotBlank() && it != isp }.distinct().joinToString(" ")
+            val finalGeo = listOf(country, geo).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+            IpEndpointInfo(
+                ip = ip,
+                location = finalGeo.ifBlank { country },
+                ispOrAsn = isp,
+                rttMs = rttMs,
+                isChinaIp = country.contains("中国") ||
+                    country.equals("China", ignoreCase = true) ||
+                    country.equals("CN", ignoreCase = true)
+            )
+        }.getOrNull()
     }
 
-    private fun fetchCloudflareTraceSummary(calls: MutableList<Call>): String {
+    private fun parseQqNewsIpJson(body: String, rttMs: Int): IpEndpointInfo? {
+        if (!body.startsWith("{")) return null
+        return runCatching {
+            val obj = JSONObject(body)
+            val ip = obj.optString("ip", "").trim()
+            if (!isValidPublicIp(ip)) return null
+            val country = obj.optString("country", "").trim()
+            val prov = obj.optString("province", "").trim()
+            val city = obj.optString("city", "").trim()
+            val isp = obj.optString("isp", "").trim()
+            val geo = listOf(country, prov, city).filter { it.isNotBlank() }.distinct().joinToString(" ")
+            IpEndpointInfo(
+                ip = ip,
+                location = geo.ifBlank { country },
+                ispOrAsn = isp,
+                rttMs = rttMs,
+                isChinaIp = country.contains("中国") ||
+                    country.equals("China", ignoreCase = true) ||
+                    country.equals("CN", ignoreCase = true)
+            )
+        }.getOrNull()
+    }
+
+    private suspend fun fetchDomesticExitInfo(calls: MutableList<Call>): IpEndpointInfo {
+        val winner = raceFirstNonNull(
+            timeoutMs = 3_000L,
+            tasks = listOf<suspend () -> IpEndpointInfo?>(
+                {
+                    val t0 = System.nanoTime()
+                    executeGetString("https://api.bilibili.com/x/web-interface/zone", calls)
+                        ?.takeIf { it.first in 200..299 }
+                        ?.let { (_, body) ->
+                            parseBilibiliIpJson(body, ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1))
+                        }
+                },
+                {
+                    val t0 = System.nanoTime()
+                    executeGetString("https://api.live.bilibili.com/xlive/web-room/v1/index/getIpInfo", calls)
+                        ?.takeIf { it.first in 200..299 }
+                        ?.let { (_, body) ->
+                            parseBilibiliIpJson(body, ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1))
+                        }
+                },
+                {
+                    val t0 = System.nanoTime()
+                    executeGetString("https://myip.ipip.net/json", calls)
+                        ?.takeIf { it.first in 200..299 }
+                        ?.let { (_, body) ->
+                            parseIpipNetJson(body, ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1))
+                        }
+                },
+                {
+                    val t0 = System.nanoTime()
+                    executeGetString("https://r.inews.qq.com/api/ip2city", calls)
+                        ?.takeIf { it.first in 200..299 }
+                        ?.let { (_, body) ->
+                            parseQqNewsIpJson(body, ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1))
+                        }
+                }
+            )
+        )
+        return winner ?: IpEndpointInfo(error = "国内接口超时")
+    }
+
+    private fun parseIpWhoIsJson(body: String, rttMs: Int): IpEndpointInfo? {
+        if (!body.startsWith("{")) return null
+        return runCatching {
+            val obj = JSONObject(body)
+            val ip = obj.optString("ip", "").trim()
+            if (!obj.optBoolean("success", true) || !isValidPublicIp(ip)) return null
+            val country = obj.optString("country", "").trim()
+            val region = obj.optString("region", "").trim()
+            val city = obj.optString("city", "").trim()
+            val conn = obj.optJSONObject("connection")
+            val asn = conn?.optInt("asn", 0) ?: 0
+            val isp = conn?.optString("isp", "").orEmpty()
+                .ifBlank { conn?.optString("org", "").orEmpty() }
+                .trim()
+            val geo = listOf(country, region, city)
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(3)
+                .joinToString(" ")
+            val asnText = buildString {
+                if (asn > 0) append("AS$asn")
+                if (isp.isNotBlank()) {
+                    if (isNotEmpty()) append(" ")
+                    append(isp)
+                }
+            }
+            val countryCode = obj.optString("country_code", "").uppercase(Locale.US)
+            IpEndpointInfo(
+                ip = ip,
+                location = geo,
+                ispOrAsn = asnText,
+                rttMs = rttMs,
+                isChinaIp = countryCode == "CN" || country.contains("中国")
+            )
+        }.getOrNull()
+    }
+
+    private fun parseIpInfoJson(body: String, rttMs: Int): IpEndpointInfo? {
+        if (!body.startsWith("{")) return null
+        return runCatching {
+            val obj = JSONObject(body)
+            val ip = obj.optString("ip", "").trim()
+            if (!isValidPublicIp(ip)) return null
+            val country = obj.optString("country", "").trim()
+            val region = obj.optString("region", "").trim()
+            val city = obj.optString("city", "").trim()
+            val org = obj.optString("org", "").trim()
+            val geo = listOf(country, region, city).filter { it.isNotBlank() }.distinct().joinToString(" ")
+            IpEndpointInfo(
+                ip = ip,
+                location = geo,
+                ispOrAsn = org,
+                rttMs = rttMs,
+                isChinaIp = country.equals("CN", ignoreCase = true)
+            )
+        }.getOrNull()
+    }
+
+    private fun parseCloudflareMetaJson(body: String, rttMs: Int): IpEndpointInfo? {
+        if (!body.startsWith("{")) return null
+        return runCatching {
+            val obj = JSONObject(body)
+            val ip = obj.optString("clientIp", "").trim()
+            if (!isValidPublicIp(ip)) return null
+            val country = obj.optString("country", "").trim()
+            val region = obj.optString("region", "").trim()
+            val city = obj.optString("city", "").trim()
+            val colo = obj.optString("colo", "").trim().uppercase(Locale.US)
+            val asn = obj.optInt("asn", 0)
+            val asOrg = obj.optString("asOrganization", "").trim()
+            val geo = listOf(country, region, city)
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(3)
+                .joinToString(" ")
+                .ifBlank { CF_COLO_NAMES[colo] ?: colo }
+            val asnText = buildString {
+                if (asn > 0) append("AS$asn")
+                if (asOrg.isNotBlank()) {
+                    if (isNotEmpty()) append(" ")
+                    append(asOrg)
+                }
+            }
+            IpEndpointInfo(
+                ip = ip,
+                location = geo,
+                ispOrAsn = asnText,
+                rttMs = rttMs,
+                isChinaIp = country.equals("CN", ignoreCase = true) || country.contains("中国")
+            )
+        }.getOrNull()
+    }
+
+    private suspend fun fetchOverseasExitInfo(calls: MutableList<Call>): IpEndpointInfo {
+        val winner = raceFirstNonNull(
+            timeoutMs = 3_000L,
+            tasks = listOf<suspend () -> IpEndpointInfo?>(
+                {
+                    val t0 = System.nanoTime()
+                    executeGetString("https://ipwho.is/?lang=zh-CN", calls)
+                        ?.takeIf { it.first in 200..299 }
+                        ?.let { (_, body) ->
+                            parseIpWhoIsJson(body, ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1))
+                        }
+                },
+                {
+                    val t0 = System.nanoTime()
+                    executeGetString("https://ipinfo.io/json", calls)
+                        ?.takeIf { it.first in 200..299 }
+                        ?.let { (_, body) ->
+                            parseIpInfoJson(body, ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1))
+                        }
+                },
+                {
+                    val t0 = System.nanoTime()
+                    executeGetString("https://speed.cloudflare.com/meta", calls)
+                        ?.takeIf { it.first in 200..299 }
+                        ?.let { (_, body) ->
+                            parseCloudflareMetaJson(body, ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1))
+                        }
+                }
+            )
+        )
+        return winner ?: IpEndpointInfo(error = "国外出口不可达")
+    }
+
+    private suspend fun fetchCloudflareTraceSummary(calls: MutableList<Call>): String {
         val resp = executeGetString("https://www.cloudflare.com/cdn-cgi/trace", calls) ?: return "未连接"
         if (resp.first !in 200..299 || resp.second.isBlank()) return "不可用"
         val map = LinkedHashMap<String, String>()
@@ -404,48 +672,87 @@ object DualExitIpInspector {
         }
     }
 
-    private fun fetchIpv6Status(calls: MutableList<Call>): String {
-        for (url in listOf("https://6.ipw.cn", "https://api6.ipify.org")) {
+    private suspend fun fetchIpv6Status(calls: MutableList<Call>): String {
+        if (!hasLocalGlobalIpv6()) {
+            return "未启用 (仅 IPv4)"
+        }
+        suspend fun probeIpv6(url: String): String? {
             val res = executeGetString(url, calls)
-            val ip = res?.second.orEmpty().trim()
-            if (res != null && res.first in 200..299 && ip.contains(':') && ip.length in 4..46) {
-                return "已启用 ($ip)"
+            val candidate = res?.second.orEmpty().trim()
+            return if (res != null && res.first in 200..299 && candidate.contains(':') && isValidPublicIp(candidate)) {
+                candidate
+            } else {
+                null
             }
         }
-        return "未启用 (仅 IPv4)"
+        val ip = raceFirstNonNull(
+            timeoutMs = 2_500L,
+            tasks = listOf<suspend () -> String?>(
+                { probeIpv6("https://6.ipw.cn") },
+                { probeIpv6("https://api6.ipify.org") }
+            )
+        )
+        return if (!ip.isNullOrBlank()) "已启用 ($ip)" else "未启用 (仅 IPv4)"
     }
 
-    private fun measureWarmedHttpRtt(
+    private suspend fun executeProbeRtt(
+        url: String,
+        calls: MutableList<Call>,
+        byteZeroOnly: Boolean
+    ): Int? = suspendCancellableCoroutine { cont ->
+        val req = Request.Builder()
+            .url(url)
+            .get()
+            .header("User-Agent", INSPECT_UA)
+            .header("Cache-Control", "no-store")
+            .apply { if (byteZeroOnly) header("Range", "bytes=0-0") }
+            .build()
+        val call = inspectClient.newCall(req)
+        synchronized(calls) { calls += call }
+        cont.invokeOnCancellation {
+            synchronized(calls) { calls -= call }
+            runCatching { call.cancel() }
+        }
+        val t0 = System.nanoTime()
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                synchronized(calls) { calls -= call }
+                if (cont.isActive) cont.resume(null)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val rttMs = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+                val ok = try {
+                    response.use { resp ->
+                        val body = resp.body
+                        if (byteZeroOnly && resp.code == 206 && (body?.contentLength() ?: -1L) in 0L..64L) {
+                            body?.byteStream()?.use { stream ->
+                                while (stream.read() != -1) {
+                                    // Drain tiny 1-byte range payload so HTTP/1.1 keep-alive reuses socket
+                                }
+                            }
+                        } else {
+                            body?.close()
+                        }
+                        resp.code in 200..399
+                    }
+                } catch (_: Exception) {
+                    false
+                } finally {
+                    synchronized(calls) { calls -= call }
+                }
+                if (cont.isActive) cont.resume(if (ok) rttMs else null)
+            }
+        })
+    }
+
+    private suspend fun measureWarmedHttpRtt(
         url: String,
         calls: MutableList<Call>,
         byteZeroOnly: Boolean = false
-    ): Int? {
-        repeat(2) { round ->
-            val req = Request.Builder()
-                .url(url)
-                .get()
-                .header("User-Agent", INSPECT_UA)
-                .header("Cache-Control", "no-store")
-                .apply { if (byteZeroOnly) header("Range", "bytes=0-0") }
-                .build()
-            val call = inspectClient.newCall(req)
-            calls += call
-            val t0 = System.nanoTime()
-            val ok = try {
-                call.execute().use { resp ->
-                    resp.body?.close()
-                    resp.code in 200..399
-                }
-            } catch (_: Exception) {
-                false
-            } finally {
-                calls -= call
-            }
-            if (round == 1 && ok) {
-                return ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
-            }
-            if (!ok) return null
-        }
-        return null
+    ): Int? = withTimeoutOrNull(2_500L) {
+        val warmOk = executeProbeRtt(url, calls, byteZeroOnly) != null
+        if (!warmOk) return@withTimeoutOrNull null
+        executeProbeRtt(url, calls, byteZeroOnly)
     }
 }

@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Public
@@ -47,77 +46,6 @@ import com.iosflow.monitor.network.SpeedStage
 import com.iosflow.monitor.ui.components.LiquidGlassCard
 import com.iosflow.monitor.ui.theme.LocalLiquidColors
 import java.util.Locale
-
-@Composable
-internal fun CompactExitIpSummaryRow(
-    state: NetworkInspectResult,
-    maskIpEnabled: Boolean,
-    onOpenIpTab: () -> Unit
-) {
-    val colors = LocalLiquidColors.current
-    val domIp = state.domestic.ip
-    val ovsIp = state.overseas.ip
-    val summaryText = when {
-        state.isDeferredCellularGuard -> "出口 IP 检测已按需待命 · 点此查看双出口与分流"
-        state.isLoading && domIp.isBlank() && ovsIp.isBlank() -> "正在后台检测国内/海外双出口 IP..."
-        domIp.isNotBlank() && ovsIp.isNotBlank() && domIp != ovsIp -> {
-            val d = if (maskIpEnabled) FlowCalculator.maskIpForShare(domIp) else domIp
-            val o = if (maskIpEnabled) FlowCalculator.maskIpForShare(ovsIp) else ovsIp
-            "分流正常 · 国内 $d / 代理 $o"
-        }
-        domIp.isNotBlank() -> {
-            val d = if (maskIpEnabled) FlowCalculator.maskIpForShare(domIp) else domIp
-            "出口 IP $d ${state.domestic.location}".trim()
-        }
-        ovsIp.isNotBlank() -> {
-            val o = if (maskIpEnabled) FlowCalculator.maskIpForShare(ovsIp) else ovsIp
-            "代理出口 $o ${state.overseas.location}".trim()
-        }
-        else -> "点此查看双出口 IP 与切 IP 工具"
-    }
-
-    LiquidGlassCard(
-        cornerRadius = 14.dp,
-        strong = false,
-        onClick = onOpenIpTab
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Public,
-                    contentDescription = null,
-                    tint = colors.accentBlue,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = summaryText,
-                    color = colors.textPrimary,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Spacer(modifier = Modifier.width(6.dp))
-            Icon(
-                imageVector = Icons.Rounded.ChevronRight,
-                contentDescription = null,
-                tint = colors.textTertiary,
-                modifier = Modifier.size(18.dp)
-            )
-        }
-    }
-}
 
 @Composable
 internal fun LiveSpeedometerCard(
@@ -180,10 +108,10 @@ internal fun LiveSpeedometerCard(
                 }
 
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    val bigVal = if (stage == SpeedStage.DOWNLOAD || stage == SpeedStage.UPLOAD) {
-                        liveMbps
-                    } else {
-                        downloadMbps
+                    val bigVal = when (stage) {
+                        SpeedStage.DOWNLOAD, SpeedStage.UPLOAD -> liveMbps
+                        SpeedStage.STOPPED -> if (downloadMbps > 0.0) downloadMbps else liveMbps
+                        else -> downloadMbps
                     }
                     Text(
                         text = String.format(Locale.US, "%.1f", bigVal),
@@ -236,7 +164,7 @@ internal fun LiveSpeedometerCard(
                 SpeedMetricTile(
                     label = "上行速率",
                     value = when {
-                        isDownloadOnlyPreset && (stage == SpeedStage.DONE || isRunning) -> "仅下行验跳"
+                        isDownloadOnlyPreset && (stage == SpeedStage.DONE || stage == SpeedStage.STOPPED || isRunning) -> "仅下行验跳"
                         uploadMbps > 0.0 -> "${String.format(Locale.US, "%.1f", uploadMbps)} Mbps"
                         else -> "--"
                     },
@@ -282,16 +210,15 @@ internal fun NetworkIpDashboardCard(
     switchIpNotice: String?,
     onToggleMaskIp: () -> Unit,
     onSwitchIp: () -> Unit,
+    onRefreshIp: () -> Unit = {},
     onCopyEndpoint: (String, IpEndpointInfo) -> Unit
 ) {
     val colors = LocalLiquidColors.current
 
-    val routeBadge = remember(state) {
+    val routeBadge = remember(state, colors) {
         val dom = state.domestic
         val ovs = state.overseas
         when {
-            state.isDeferredCellularGuard ->
-                "蜂窝直连防跳保护 · 点右上「刷新IP」按需检测" to colors.accentOrange
             state.isLoading && dom.ip.isBlank() && ovs.ip.isBlank() ->
                 "正在检测出口线路..." to colors.textSecondary
             dom.ip.isNotBlank() && ovs.ip.isNotBlank() && dom.ip != ovs.ip && dom.isChinaIp == true ->
@@ -300,6 +227,14 @@ internal fun NetworkIpDashboardCard(
                 "全局直连 · 未开启海外分流" to colors.accentGreen
             dom.isChinaIp == false ->
                 "全局代理 · 国内流量亦经代理(注意跳点)" to colors.accentOrange
+            dom.ip.isNotBlank() && ovs.ip.isNotBlank() && dom.ip != ovs.ip ->
+                "双出口分流中 · 国内/海外出口已分离" to colors.accentBlue
+            dom.ip.isNotBlank() && dom.ip == ovs.ip ->
+                "全局直连 · 未开启海外分流" to colors.accentGreen
+            state.isLoading && dom.ip.isNotBlank() && ovs.ip.isBlank() && ovs.error == null ->
+                "国内直连已就绪 · 正在检测海外分流..." to colors.accentBlue
+            state.isLoading && ovs.ip.isNotBlank() && dom.ip.isBlank() && dom.error == null ->
+                "海外出口已就绪 · 正在检测国内直连..." to colors.accentBlue
             ovs.ip.isNotBlank() && dom.ip.isBlank() ->
                 "海外/代理连通 · 国内接口超时" to colors.accentOrange
             dom.ip.isNotBlank() && ovs.ip.isBlank() ->
@@ -368,7 +303,7 @@ internal fun NetworkIpDashboardCard(
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(colors.accentOrange.copy(alpha = 0.14f))
-                            .clickable(enabled = !isSwitchingIp && !state.isLoading, onClick = onSwitchIp)
+                            .clickable(enabled = !isSwitchingIp, onClick = onSwitchIp)
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                     ) {
                         if (isSwitchingIp) {
@@ -443,9 +378,9 @@ internal fun NetworkIpDashboardCard(
                     info = state.domestic,
                     maskIpEnabled = maskIpEnabled,
                     isLoading = state.isLoading,
-                    isDeferred = state.isDeferredCellularGuard,
                     modifier = Modifier.weight(1f),
-                    onClick = { onCopyEndpoint("国内IP", state.domestic) }
+                    onClick = { onCopyEndpoint("国内IP", state.domestic) },
+                    onRetry = onRefreshIp
                 )
                 IpExitTile(
                     title = "国外 / 代理出口",
@@ -454,9 +389,9 @@ internal fun NetworkIpDashboardCard(
                     info = state.overseas,
                     maskIpEnabled = maskIpEnabled,
                     isLoading = state.isLoading,
-                    isDeferred = state.isDeferredCellularGuard,
                     modifier = Modifier.weight(1f),
-                    onClick = { onCopyEndpoint("国外IP", state.overseas) }
+                    onClick = { onCopyEndpoint("国外IP", state.overseas) },
+                    onRetry = onRefreshIp
                 )
             }
 
@@ -549,11 +484,7 @@ internal fun NetworkIpDashboardCard(
                         Text(text = name, color = colors.textSecondary, fontSize = 11.sp, maxLines = 1)
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = rtt?.let { "${it} ms" } ?: when {
-                                state.isLoading -> "..."
-                                state.isDeferredCellularGuard -> "待测"
-                                else -> "超时"
-                            },
+                            text = rtt?.let { "${it} ms" } ?: if (state.isLoading) "..." else "超时",
                             color = rttColor,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
@@ -575,16 +506,22 @@ private fun IpExitTile(
     info: IpEndpointInfo,
     maskIpEnabled: Boolean,
     isLoading: Boolean,
-    isDeferred: Boolean = false,
     modifier: Modifier = Modifier,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onRetry: () -> Unit = {}
 ) {
     val colors = LocalLiquidColors.current
+    val tileLoading = isLoading && info.ip.isBlank() && info.error == null
+    val canCopy = info.ip.isNotBlank()
+    val canRetry = info.ip.isBlank() && !tileLoading
+
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
             .background(colors.pillTrack)
-            .clickable(enabled = info.ip.isNotBlank(), onClick = onClick)
+            .clickable(enabled = canCopy || canRetry) {
+                if (canCopy) onClick() else onRetry()
+            }
             .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
@@ -608,7 +545,7 @@ private fun IpExitTile(
                     maxLines = 1
                 )
             }
-            if (info.ip.isNotBlank()) {
+            if (canCopy) {
                 Icon(
                     imageVector = Icons.Rounded.ContentCopy,
                     contentDescription = "复制IP",
@@ -621,7 +558,7 @@ private fun IpExitTile(
         Text(
             text = when {
                 info.ip.isNotBlank() -> if (maskIpEnabled) FlowCalculator.maskIpForShare(info.ip) else info.ip
-                isLoading -> "查询中..."
+                tileLoading -> "查询中..."
                 else -> info.error ?: "不可达"
             },
             color = if (info.ip.isNotBlank()) colors.textPrimary else colors.textTertiary,
@@ -645,14 +582,15 @@ private fun IpExitTile(
         Text(
             text = subLine.ifBlank {
                 when {
-                    isLoading -> "等待响应"
-                    isDeferred -> "点右上刷新IP"
-                    else -> "点击刷新重试"
+                    info.ip.isNotBlank() -> "点击复制出口 IP"
+                    tileLoading -> "等待响应"
+                    else -> "点右上「刷新IP」重试"
                 }
             },
             color = colors.textSecondary,
             fontSize = 11.sp,
             lineHeight = 14.sp,
+            minLines = 2,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
@@ -690,15 +628,13 @@ private fun SpeedMetricTile(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
-        if (sub.isNotBlank()) {
-            Spacer(modifier = Modifier.height(1.dp))
-            Text(
-                text = sub,
-                color = colors.textTertiary,
-                fontSize = 11.sp,
-                style = TextStyle(fontFeatureSettings = "tnum"),
-                maxLines = 1
-            )
-        }
+        Spacer(modifier = Modifier.height(1.dp))
+        Text(
+            text = sub.ifBlank { " " },
+            color = colors.textTertiary,
+            fontSize = 11.sp,
+            style = TextStyle(fontFeatureSettings = "tnum"),
+            maxLines = 1
+        )
     }
 }

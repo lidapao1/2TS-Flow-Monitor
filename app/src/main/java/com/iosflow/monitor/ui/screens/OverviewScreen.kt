@@ -50,6 +50,8 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -1059,7 +1061,11 @@ internal fun OneTsCard(
 @Composable
 private fun rememberLiveNetworkEnv(): NetworkEnvSnapshot {
     val context = LocalContext.current
+    val envRevision by NetworkEnvInspector.envRevision.collectAsState()
     var env by remember { mutableStateOf(NetworkEnvInspector.inspect(context)) }
+    LaunchedEffect(context, envRevision) {
+        env = NetworkEnvInspector.inspectAsync(context, forceProbe = envRevision == 0)
+    }
     DisposableEffect(context) {
         val cm = runCatching {
             context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
