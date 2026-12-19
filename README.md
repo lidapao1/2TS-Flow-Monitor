@@ -10,6 +10,12 @@
 
 当前版本：`v2.73.2`（`minSdk 26` / `targetSdk 35`，206 项单元测试通过，Kotlin 编译器 0 警告，Android Lint 0 错误）
 
+## 界面预览
+
+| 套餐与跳点概览 | 多卡长效保活 | 悬浮窗与状态栏面板 | 四节点防漏跑测速 |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/01_overview.png" width="210" alt="套餐与跳点概览" /> | <img src="docs/screenshots/02_accounts.png" width="210" alt="多卡长效保活" /> | <img src="docs/screenshots/03_monitor.png" width="210" alt="悬浮窗与状态栏面板" /> | <img src="docs/screenshots/04_speedtest.png" width="210" alt="四节点防漏跑测速" /> |
+
 ---
 
 ## 核心功能
