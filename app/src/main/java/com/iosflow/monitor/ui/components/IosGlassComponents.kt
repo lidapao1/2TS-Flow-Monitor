@@ -205,111 +205,107 @@ fun LiquidFloatingTabBar(
         listOf(
             TabItem("概览", Icons.Rounded.DonutLarge),
             TabItem("账号", Icons.Rounded.SimCard),
-            TabItem("悬浮窗", Icons.Rounded.Sensors),
+            TabItem("监控", Icons.Rounded.Sensors),
             TabItem("设置", Icons.Rounded.Settings)
         )
     }
     val shape = CircleShape
-    // Keep floating dock legible above scrolling text even when card glass alpha is dialed down to 35%
-    val capsuleFill = colors.glassSurfaceStrong.copy(
-        alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.88f)
-    )
-    val selectedPillFill = colors.accentBlue.copy(alpha = if (colors.isDark) 0.20f else 0.12f)
-    val unselectedTint = Color(0xFF8E8E93)
+    val selectedPillFill = if (colors.isDark) {
+        Color.White.copy(alpha = 0.16f)
+    } else {
+        Color.White.copy(alpha = 0.62f)
+    }
+    val selectedPillBorder = if (colors.isDark) {
+        Color.White.copy(alpha = 0.24f)
+    } else {
+        Color.White.copy(alpha = 0.85f)
+    }
+    val unselectedTint = if (colors.isDark) Color(0xFFB4B4BE) else Color(0xFF5A5A66)
 
     val navBottom = rememberAdaptiveNavInset()
 
     Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(start = 36.dp, end = 36.dp, top = 10.dp, bottom = navBottom + 10.dp),
-        contentAlignment = Alignment.Center
+        modifier = modifier.fillMaxWidth(),
+        contentAlignment = Alignment.BottomCenter
     ) {
-        BoxWithConstraints(
+        LiquidBottomProgressiveScrim(
+            height = navBottom + 78.dp,
+            modifier = Modifier.align(Alignment.BottomCenter)
+        )
+
+        LiquidRealGlassBox(
+            shape = shape,
+            blurRadius = 28.dp,
+            showSpecularRim = true,
             modifier = Modifier
-                .widthIn(max = 304.dp)
+                .padding(start = 32.dp, end = 32.dp, top = 8.dp, bottom = navBottom + 10.dp)
+                .widthIn(max = 312.dp)
                 .fillMaxWidth()
-                .height(58.dp)
-                .let { m ->
-                    if (!colors.isDark && capsuleFill.alpha >= 0.90f) {
-                        val shadowColor = Color.Black.copy(alpha = 0.10f)
-                        m.shadow(
-                            elevation = 12.dp,
-                            shape = shape,
-                            ambientColor = shadowColor,
-                            spotColor = shadowColor
-                        )
-                    } else {
-                        m
-                    }
-                }
-                .clip(shape)
-                .background(color = capsuleFill, shape = shape)
-                .let { m ->
-                    if (colors.isDark) {
-                        m.border(0.5.dp, Color(0x28FFFFFF), shape)
-                    } else {
-                        m.border(0.5.dp, Color(0x0E000000), shape)
-                    }
-                }
-                .padding(4.dp)
+                .height(60.dp)
         ) {
-            val count = tabs.size
-            val itemWidth = maxWidth / count
-            val safeIndex = selectedIndex.coerceIn(0, count - 1)
-            val indicatorOffset by animateDpAsState(
-                targetValue = itemWidth * safeIndex,
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = Spring.StiffnessMediumLow
-                ),
-                label = "tab_indicator"
-            )
-
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
-                    .offset { IntOffset(indicatorOffset.roundToPx(), 0) }
-                    .width(itemWidth)
-                    .fillMaxHeight()
-                    .clip(CircleShape)
-                    .background(color = selectedPillFill, shape = CircleShape)
-            )
+                    .fillMaxSize()
+                    .padding(4.dp)
+            ) {
+                val count = tabs.size
+                val itemWidth = maxWidth / count
+                val safeIndex = selectedIndex.coerceIn(0, count - 1)
+                val indicatorOffset by animateDpAsState(
+                    targetValue = itemWidth * safeIndex,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    ),
+                    label = "tab_indicator"
+                )
 
-            Row(modifier = Modifier.fillMaxSize()) {
-                tabs.forEachIndexed { index, item ->
-                    val selected = index == safeIndex
-                    val tint by animateColorAsState(
-                        targetValue = if (selected) colors.accentBlue else unselectedTint,
-                        animationSpec = tween(180),
-                        label = "tab_tint_$index"
-                    )
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(CircleShape)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = { onSelect(index) }
-                            ),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = item.icon,
-                            contentDescription = item.label,
-                            tint = tint,
-                            modifier = Modifier.size(21.dp)
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(indicatorOffset.roundToPx(), 0) }
+                        .width(itemWidth)
+                        .fillMaxHeight()
+                        .clip(CircleShape)
+                        .background(color = selectedPillFill, shape = CircleShape)
+                        .border(0.6.dp, selectedPillBorder, CircleShape)
+                )
+
+                Row(modifier = Modifier.fillMaxSize()) {
+                    tabs.forEachIndexed { index, item ->
+                        val selected = index == safeIndex
+                        val tint by animateColorAsState(
+                            targetValue = if (selected) colors.accentBlue else unselectedTint,
+                            animationSpec = tween(180),
+                            label = "tab_tint_$index"
                         )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = item.label,
-                            color = tint,
-                            fontSize = 10.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 1
-                        )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = { onSelect(index) }
+                                ),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = item.icon,
+                                contentDescription = item.label,
+                                tint = tint,
+                                modifier = Modifier.size(21.dp)
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = item.label,
+                                color = tint,
+                                fontSize = 10.5.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }

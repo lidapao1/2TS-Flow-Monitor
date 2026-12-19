@@ -215,6 +215,33 @@ class StorageTemplateAndLifecycleTest {
             )
         )
         assertTrue(KeepAliveScheduler.shouldArmKeepAlive(isOverlayDesired = false, accounts = mobileAppDirect))
+        assertEquals(
+            KeepAliveScheduler.APP_LONG_LIVED_ALARM_INTERVAL_MS,
+            KeepAliveScheduler.resolveAdaptiveAlarmIntervalMs(mobileAppDirect)
+        )
+        assertEquals(
+            KeepAliveScheduler.APP_LONG_LIVED_ALARM_INTERVAL_MS,
+            KeepAliveScheduler.resolveAdaptiveAlarmIntervalMs(unicomOnly)
+        )
+
+        val mobileH5Only = listOf(
+            CarrierAccount(
+                "m2",
+                "移动微厅",
+                Carrier.MOBILE,
+                AuthMode.MANUAL_COOKIE,
+                phone = "13800138001",
+                cookie = "JSESSIONID=abc; telNum=13800138001"
+            )
+        )
+        assertEquals(
+            KeepAliveScheduler.H5_ALARM_INTERVAL_MS,
+            KeepAliveScheduler.resolveAdaptiveAlarmIntervalMs(mobileH5Only)
+        )
+        assertEquals(
+            KeepAliveScheduler.H5_ALARM_INTERVAL_MS,
+            KeepAliveScheduler.resolveAdaptiveAlarmIntervalMs(mobileAppDirect + mobileH5Only)
+        )
     }
 
     @Test

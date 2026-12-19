@@ -20,6 +20,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -33,8 +34,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.core.content.ContextCompat
@@ -50,7 +49,9 @@ import com.iosflow.monitor.network.ExitIpResolver
 import com.iosflow.monitor.network.NetworkEnvInspector
 import com.iosflow.monitor.service.FloatWindowService
 import com.iosflow.monitor.ui.components.IosAlertDialog
+import com.iosflow.monitor.ui.components.LiquidBackdropHost
 import com.iosflow.monitor.ui.components.LiquidFloatingTabBar
+import com.iosflow.monitor.ui.components.LiquidStatusBarGlassScrim
 import com.iosflow.monitor.ui.screens.AccountEditorSheet
 import com.iosflow.monitor.ui.screens.AccountsScreen
 import com.iosflow.monitor.ui.screens.AdvancedSettingsHubSheet
@@ -60,18 +61,18 @@ import com.iosflow.monitor.ui.screens.BackupRestoreSheet
 import com.iosflow.monitor.ui.screens.CacheLogViewerSheet
 import com.iosflow.monitor.ui.screens.CarrierServicePortalSheet
 import com.iosflow.monitor.ui.screens.FlowHistorySheet
-import com.iosflow.monitor.ui.screens.FreeFlowClaimSheet
 import com.iosflow.monitor.ui.screens.HostProbeSheet
 import com.iosflow.monitor.ui.screens.MonitorScreen
 import com.iosflow.monitor.ui.screens.OverlayTemplateStudioSheet
+import com.iosflow.monitor.ui.screens.OverviewLiquidGlassTopBar
 import com.iosflow.monitor.ui.screens.OverviewScreen
 import com.iosflow.monitor.ui.screens.SettingsScreen
 import com.iosflow.monitor.ui.screens.SpeedTestSheet
-import com.iosflow.monitor.ui.screens.UnicomOnlineRecordSheet
 import com.iosflow.monitor.ui.theme.LiquidBackground
 import com.iosflow.monitor.ui.theme.LiquidGlassTheme
 import com.iosflow.monitor.ui.theme.LocalLiquidColors
 import com.iosflow.monitor.ui.theme.ThemeBitmapLoader
+import com.iosflow.monitor.ui.theme.ThemePackCatalog
 import com.iosflow.monitor.ui.webview.CarrierWebLoginDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -229,8 +230,6 @@ class MainActivity : ComponentActivity() {
             var speedTestReturnOrigin by remember { mutableStateOf<String?>(null) }
             var showHostProbe by remember { mutableStateOf(false) }
             var showFlowHistory by remember { mutableStateOf(false) }
-            var showFreeFlowClaim by remember { mutableStateOf(false) }
-            var showOnlineRecords by remember { mutableStateOf(false) }
             var showOverlayStudio by remember { mutableStateOf(false) }
             var showCacheViewer by remember { mutableStateOf(false) }
             var showServicePortal by remember { mutableStateOf(false) }
@@ -294,7 +293,17 @@ class MainActivity : ComponentActivity() {
             val baseDensity = LocalDensity.current
             val effectiveDensity = baseDensity.density * (settings.appDensityScalePermille / 1000f).coerceIn(0.85f, 1.12f)
             val effectiveFontScale = baseDensity.fontScale * (settings.appFontScalePermille / 1000f).coerceIn(0.80f, 1.35f)
-            var mascotStickerBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+            var mascotStickerBitmap by remember(
+                settings.mascotStickerEnabled,
+                settings.customStickerUsed,
+                settings.themePackId,
+                settings.activeBgSource,
+                themeBgRevision
+            ) {
+                mutableStateOf(
+                    ThemeBitmapLoader.getCachedStickerImageBitmap(settings, themeBgRevision, 192)
+                )
+            }
 
             LaunchedEffect(
                 settings.mascotStickerEnabled,
@@ -303,12 +312,12 @@ class MainActivity : ComponentActivity() {
                 settings.activeBgSource,
                 themeBgRevision
             ) {
-                mascotStickerBitmap = if (settings.mascotStickerEnabled) {
-                    withContext(Dispatchers.Default) {
-                        ThemeBitmapLoader.loadActiveStickerBitmap(this@MainActivity, settings, 192)?.asImageBitmap()
+                if (!settings.mascotStickerEnabled) {
+                    mascotStickerBitmap = null
+                } else if (mascotStickerBitmap == null) {
+                    mascotStickerBitmap = withContext(Dispatchers.Default) {
+                        ThemeBitmapLoader.loadActiveStickerImageBitmap(this@MainActivity, settings, 192)
                     }
-                } else {
-                    null
                 }
             }
 
@@ -320,182 +329,204 @@ class MainActivity : ComponentActivity() {
                 themePackId = settings.themePackId,
                 cardAlphaPermille = settings.appCardAlphaPermille
             ) {
-                LiquidBackground(modifier = Modifier.fillMaxSize()) {
-                    Crossfade(
-                        targetState = selectedTab,
-                        label = "MainTabs"
-                    ) { tabIndex ->
-                        when (tabIndex) {
-                            0 -> OverviewScreen(
-                                activeAccount = activeAccount,
-                                allAccounts = accounts,
-                                baselineSnapshot = baselineSnapshot,
-                                latestSnapshot = latestSnapshot,
-                                latestByAccount = latestByAccount,
-                                billingCycleDay = settings.billingCycleDay,
-                                flowDiff = flowDiff,
-                                isRefreshing = isRefreshing,
-                                isOverlayRunning = isOverlayRunning,
-                                lastError = lastError,
-                                onSelectAccount = { viewModel.selectAccount(it) },
-                                onRefresh = { viewModel.refreshActiveAccount() },
-                                onToggleOverlay = {
-                                    viewModel.toggleOverlay { openOverlaySettings() }
-                                },
-                                onResetBaseline = { viewModel.resetBaseline() },
-                                onNavigateToAccounts = { selectedTab = 1 },
-                                onQuickRelogin = {
-                                    val target = activeAccount
-                                    if (target == null) {
-                                        selectedTab = 1
-                                    } else if (target.authMode == com.iosflow.monitor.model.AuthMode.WEB_COOKIE) {
-                                        quickReloginTarget = target
-                                        webLoginInitialPhone = target.phone
-                                        webLoginUrlKey = ""
-                                        webLoginCarrier = target.carrier
-                                    } else {
-                                        editingAccount = target
-                                        prefilledCookie = null
-                                        prefilledExtraJson = null
-                                        prefilledPhone = null
-                                        showEditor = true
-                                    }
-                                },
-                                onToggleTheme = {
-                                    viewModel.updateSettings { cur ->
-                                        val currentlyDark = when (cur.themePreference) {
-                                            ThemePreference.DARK -> true
-                                            ThemePreference.LIGHT -> false
-                                            ThemePreference.SYSTEM -> systemIsDark
-                                        }
-                                        cur.copy(
-                                            themePreference = if (currentlyDark) ThemePreference.LIGHT else ThemePreference.DARK
+                val colors = LocalLiquidColors.current
+                val overviewAccent = remember(settings.themePackId, settings.accentPreset, colors.isDark) {
+                    ThemePackCatalog.resolveOverviewAccent(
+                        settings.themePackId,
+                        settings.accentPreset,
+                        colors.isDark
+                    )
+                }
+                Box(modifier = Modifier.fillMaxSize()) {
+                    LiquidBackdropHost(
+                        modifier = Modifier.fillMaxSize(),
+                        backdropContent = {
+                            LiquidBackground(modifier = Modifier.fillMaxSize()) {
+                                Crossfade(
+                                    targetState = selectedTab,
+                                    label = "MainTabs"
+                                ) { tabIndex ->
+                                    when (tabIndex) {
+                                        0 -> OverviewScreen(
+                                            activeAccount = activeAccount,
+                                            allAccounts = accounts,
+                                            baselineSnapshot = baselineSnapshot,
+                                            latestSnapshot = latestSnapshot,
+                                            latestByAccount = latestByAccount,
+                                            billingCycleDay = settings.billingCycleDay,
+                                            flowDiff = flowDiff,
+                                            isRefreshing = isRefreshing,
+                                            isOverlayRunning = isOverlayRunning,
+                                            lastError = lastError,
+                                            onSelectAccount = { viewModel.selectAccount(it) },
+                                            onRefresh = { viewModel.refreshActiveAccount() },
+                                            onToggleOverlay = {
+                                                viewModel.toggleOverlay { openOverlaySettings() }
+                                            },
+                                            onResetBaseline = { viewModel.resetBaseline() },
+                                            onNavigateToAccounts = { selectedTab = 1 },
+                                            onQuickRelogin = {
+                                                val target = activeAccount
+                                                if (target == null) {
+                                                    selectedTab = 1
+                                                } else if (target.authMode == AuthMode.WEB_COOKIE) {
+                                                    quickReloginTarget = target
+                                                    webLoginInitialPhone = target.phone
+                                                    webLoginUrlKey = ""
+                                                    webLoginCarrier = target.carrier
+                                                } else {
+                                                    editingAccount = target
+                                                    prefilledCookie = null
+                                                    prefilledExtraJson = null
+                                                    prefilledPhone = null
+                                                    showEditor = true
+                                                }
+                                            },
+                                            themePackId = settings.themePackId,
+                                            accentPreset = settings.accentPreset,
+                                            onOpenSpeedTest = {
+                                                speedTestReturnOrigin = null
+                                                pendingVerifySpoofHost = null
+                                                showSpeedTest = true
+                                            },
+                                            onOpenHostProbe = { showHostProbe = true },
+                                            onOpenFlowHistory = { showFlowHistory = true },
+                                            onOpenServicePortal = { showServicePortal = true },
+                                            categoryOverrides = categoryOverrides,
+                                            onSetPackageCategoryOverride = { title, cat ->
+                                                viewModel.setPackageCategoryOverride(title, cat)
+                                            },
+                                            onShowMessage = { msg ->
+                                                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                                            }
+                                        )
+
+                                        1 -> AccountsScreen(
+                                            accounts = accounts,
+                                            activeAccountId = activeAccountId,
+                                            latestByAccount = latestByAccount,
+                                            baselineByAccount = baselineByAccount,
+                                            keepAliveStatsByAccount = keepAliveStatsByAccount,
+                                            lastErrorByAccount = lastErrorByAccount,
+                                            settings = settings,
+                                            isBatteryOptIgnored = isBatteryOptIgnored,
+                                            isRefreshingAll = isRefreshingAll,
+                                            onRequestBatteryOptimization = { openBatteryOptimizationSettings() },
+                                            onRefreshAllAccounts = { viewModel.refreshAllAccounts() },
+                                            onSelectAccount = { viewModel.selectAccount(it) },
+                                            onAddAccount = {
+                                                editingAccount = null
+                                                prefilledCookie = null
+                                                prefilledExtraJson = null
+                                                prefilledPhone = null
+                                                showEditor = true
+                                            },
+                                            onEditAccount = { acc ->
+                                                editingAccount = acc
+                                                prefilledCookie = null
+                                                prefilledExtraJson = null
+                                                prefilledPhone = null
+                                                showEditor = true
+                                            },
+                                            onDeleteAccount = { viewModel.deleteAccount(it) },
+                                            onTestAccount = { acc ->
+                                                viewModel.refreshSingleAccount(acc)
+                                            },
+                                            onKeepAliveAccount = { viewModel.keepAliveAccount(it) }
+                                        )
+
+                                        2 -> MonitorScreen(
+                                            settings = settings,
+                                            isOverlayRunning = isOverlayRunning,
+                                            hasOverlayPermission = hasOverlayPermission,
+                                            activeAccount = activeAccount,
+                                            latestSnapshot = latestSnapshot,
+                                            flowDiff = flowDiff,
+                                            pollCount = activeAccount?.let { pollCountByAccount[it.id] } ?: 0,
+                                            onToggleOverlay = {
+                                                viewModel.toggleOverlay { openOverlaySettings() }
+                                            },
+                                            onRequestOverlayPermission = { openOverlaySettings() },
+                                            onUpdateSettings = { viewModel.updateSettings(it) },
+                                            onResetOverlayPosition = { viewModel.resetOverlayPosition() },
+                                            onOpenOverlayStudio = { showOverlayStudio = true },
+                                            onOpenAlertSettings = { showAlertSettings = true }
+                                        )
+
+                                        3 -> SettingsScreen(
+                                            settings = settings,
+                                            isBatteryOptimizationIgnored = isBatteryOptIgnored,
+                                            onUpdateSettings = { viewModel.updateSettings(it) },
+                                            onRequestBatteryOptimization = { openBatteryOptimizationSettings() },
+                                            onCopyKeepAliveReport = {
+                                                com.iosflow.monitor.network.KeepAliveCookieInspector.buildRedactedInspectionReport(
+                                                    accounts = accounts,
+                                                    statsMap = keepAliveStatsByAccount,
+                                                    isBatteryWhitelisted = isBatteryOptIgnored,
+                                                    isOverlayRunning = isOverlayRunning,
+                                                    lastErrorMap = lastErrorByAccount
+                                                )
+                                            },
+                                            onTestWebhook = { url -> viewModel.testWebhookPush(url) },
+                                            onShowToast = { msg -> Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show() },
+                                            onOpenAppearanceSettings = { showAppearanceSettings = true },
+                                            onOpenAdvancedSettings = { showAdvancedSettings = true },
+                                            onOpenCacheViewer = { showCacheViewer = true },
+                                            onOpenBackupSheet = { showBackupSheet = true },
+                                            onExitUiOnly = {
+                                                finish()
+                                            },
+                                            onExitAppCompletely = {
+                                                FloatWindowService.stop(this@MainActivity)
+                                                finishAndRemoveTask()
+                                            },
+                                            onShowDisclaimer = { showDisclaimerDialog = true }
                                         )
                                     }
-                                },
-                                themePackId = settings.themePackId,
-                                accentPreset = settings.accentPreset,
-                                mascotStickerBitmap = mascotStickerBitmap,
-                                onOpenThemeGallery = { showAppearanceSettings = true },
-                                onOpenSpeedTest = {
-                                    speedTestReturnOrigin = null
-                                    pendingVerifySpoofHost = null
-                                    showSpeedTest = true
-                                },
-                                onOpenOnlineRecords = { showOnlineRecords = true },
-                                onOpenHostProbe = { showHostProbe = true },
-                                onOpenFlowHistory = { showFlowHistory = true },
-                                onOpenFreeFlowClaim = { showFreeFlowClaim = true },
-                                onOpenServicePortal = { showServicePortal = true },
-                                categoryOverrides = categoryOverrides,
-                                onSetPackageCategoryOverride = { title, cat ->
-                                    viewModel.setPackageCategoryOverride(title, cat)
-                                },
-                                onShowMessage = { msg ->
-                                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                                 }
-                            )
+                            }
+                        },
+                        overlayContent = {
+                            if (selectedTab == 0) {
+                                OverviewLiquidGlassTopBar(
+                                    accentColor = overviewAccent,
+                                    activeAccount = activeAccount,
+                                    allAccounts = accounts,
+                                    latestByAccount = latestByAccount,
+                                    isRefreshing = isRefreshing,
+                                    isOverlayRunning = isOverlayRunning,
+                                    lastError = lastError,
+                                    isDark = colors.isDark,
+                                    onSelectAccount = { viewModel.selectAccount(it) },
+                                    onNavigateToAccounts = { selectedTab = 1 },
+                                    mascotStickerBitmap = mascotStickerBitmap,
+                                    onOpenThemeGallery = { showAppearanceSettings = true },
+                                    onToggleTheme = {
+                                        viewModel.updateSettings { cur ->
+                                            val currentlyDark = when (cur.themePreference) {
+                                                ThemePreference.DARK -> true
+                                                ThemePreference.LIGHT -> false
+                                                ThemePreference.SYSTEM -> systemIsDark
+                                            }
+                                            cur.copy(
+                                                themePreference = if (currentlyDark) ThemePreference.LIGHT else ThemePreference.DARK
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.align(Alignment.TopCenter)
+                                )
+                            } else {
+                                LiquidStatusBarGlassScrim(
+                                    modifier = Modifier.align(Alignment.TopCenter)
+                                )
+                            }
 
-                            1 -> AccountsScreen(
-                                accounts = accounts,
-                                activeAccountId = activeAccountId,
-                                latestByAccount = latestByAccount,
-                                baselineByAccount = baselineByAccount,
-                                keepAliveStatsByAccount = keepAliveStatsByAccount,
-                                lastErrorByAccount = lastErrorByAccount,
-                                settings = settings,
-                                isBatteryOptIgnored = isBatteryOptIgnored,
-                                isRefreshingAll = isRefreshingAll,
-                                onRequestBatteryOptimization = { openBatteryOptimizationSettings() },
-                                onRefreshAllAccounts = { viewModel.refreshAllAccounts() },
-                                onSelectAccount = { viewModel.selectAccount(it) },
-                                onAddAccount = {
-                                    editingAccount = null
-                                    prefilledCookie = null
-                                    prefilledExtraJson = null
-                                    prefilledPhone = null
-                                    showEditor = true
-                                },
-                                onEditAccount = { acc ->
-                                    editingAccount = acc
-                                    prefilledCookie = null
-                                    prefilledExtraJson = null
-                                    prefilledPhone = null
-                                    showEditor = true
-                                },
-                                onDeleteAccount = { viewModel.deleteAccount(it) },
-                                onTestAccount = { acc ->
-                                    viewModel.refreshSingleAccount(acc)
-                                },
-                                onKeepAliveAccount = { viewModel.keepAliveAccount(it) }
-                            )
-
-                            2 -> MonitorScreen(
-                                settings = settings,
-                                isOverlayRunning = isOverlayRunning,
-                                hasOverlayPermission = hasOverlayPermission,
-                                activeAccount = activeAccount,
-                                latestSnapshot = latestSnapshot,
-                                flowDiff = flowDiff,
-                                pollCount = activeAccount?.let { pollCountByAccount[it.id] } ?: 0,
-                                onToggleOverlay = {
-                                    viewModel.toggleOverlay { openOverlaySettings() }
-                                },
-                                onRequestOverlayPermission = { openOverlaySettings() },
-                                onUpdateSettings = { viewModel.updateSettings(it) },
-                                onResetOverlayPosition = { viewModel.resetOverlayPosition() },
-                                onOpenOverlayStudio = { showOverlayStudio = true },
-                                onOpenAlertSettings = { showAlertSettings = true },
-                                onOpenAdvancedSettings = { showAdvancedSettings = true },
-                                onOpenThemeSettings = { showAppearanceSettings = true }
-                            )
-
-                            3 -> SettingsScreen(
-                                settings = settings,
-                                isBatteryOptimizationIgnored = isBatteryOptIgnored,
-                                onUpdateSettings = { viewModel.updateSettings(it) },
-                                onRequestBatteryOptimization = { openBatteryOptimizationSettings() },
-                                onOpenSpeedTest = {
-                                    pendingVerifySpoofHost = null
-                                    showSpeedTest = true
-                                },
-                                onOpenHostProbe = { showHostProbe = true },
-                                onOpenFlowHistory = { showFlowHistory = true },
-                                onOpenFreeFlowClaim = { showFreeFlowClaim = true },
-                                onCopyKeepAliveReport = {
-                                    com.iosflow.monitor.network.KeepAliveCookieInspector.buildRedactedInspectionReport(
-                                        accounts = accounts,
-                                        statsMap = keepAliveStatsByAccount,
-                                        isBatteryWhitelisted = isBatteryOptIgnored,
-                                        isOverlayRunning = isOverlayRunning,
-                                        lastErrorMap = lastErrorByAccount
-                                    )
-                                },
-                                onTestWebhook = { url -> viewModel.testWebhookPush(url) },
-                                onShowToast = { msg -> Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show() },
-                                onOpenAppearanceSettings = { showAppearanceSettings = true },
-                                onOpenOverlayStudio = { showOverlayStudio = true },
-                                onOpenAlertSettings = { showAlertSettings = true },
-                                onOpenAdvancedSettings = { showAdvancedSettings = true },
-                                onOpenCacheViewer = { showCacheViewer = true },
-                                onOpenBackupSheet = { showBackupSheet = true },
-                                onOpenServicePortal = { showServicePortal = true },
-                                onExitUiOnly = {
-                                    finish()
-                                },
-                                onExitAppCompletely = {
-                                    FloatWindowService.stop(this@MainActivity)
-                                    finishAndRemoveTask()
-                                },
-                                onShowDisclaimer = { showDisclaimerDialog = true }
+                            LiquidFloatingTabBar(
+                                selectedIndex = selectedTab,
+                                onSelect = { selectedTab = it },
+                                modifier = Modifier.align(Alignment.BottomCenter)
                             )
                         }
-                    }
-
-                    LiquidFloatingTabBar(
-                        selectedIndex = selectedTab,
-                        onSelect = { selectedTab = it },
-                        modifier = Modifier.align(Alignment.BottomCenter)
                     )
 
                     if (showEditor) {
@@ -590,7 +621,6 @@ class MainActivity : ComponentActivity() {
                                 showSpeedTest = false
                                 when (origin) {
                                     "host_probe" -> showHostProbe = true
-                                    "free_claim" -> showFreeFlowClaim = true
                                 }
                             }
                         )
@@ -606,21 +636,6 @@ class MainActivity : ComponentActivity() {
                                 showSpeedTest = true
                             },
                             onDismiss = { showHostProbe = false }
-                        )
-                    }
-
-                    if (showFreeFlowClaim) {
-                        FreeFlowClaimSheet(
-                            activeCarrier = activeAccount?.carrier ?: Carrier.MOBILE,
-                            activeAccountId = activeAccountId,
-                            accounts = accounts,
-                            onLaunchSpeedVerify = { host ->
-                                showFreeFlowClaim = false
-                                speedTestReturnOrigin = "free_claim"
-                                pendingVerifySpoofHost = host
-                                showSpeedTest = true
-                            },
-                            onDismiss = { showFreeFlowClaim = false }
                         )
                     }
 
@@ -644,18 +659,18 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    val recordAcc = activeAccount
-                    if (showOnlineRecords && recordAcc != null && recordAcc.carrier == Carrier.UNICOM) {
-                        UnicomOnlineRecordSheet(
-                            account = recordAcc,
-                            onCredentialsRefreshed = { refreshedCookie, refreshedToken ->
-                                viewModel.updateAccountCookieSilently(
-                                    recordAcc.id,
-                                    refreshedCookie,
-                                    refreshedToken
-                                )
+                    if (showServicePortal) {
+                        CarrierServicePortalSheet(
+                            settings = settings,
+                            accounts = accounts,
+                            activeCarrier = activeAccount?.carrier ?: Carrier.UNICOM,
+                            activeAccountId = activeAccountId,
+                            onUpdateSettings = { viewModel.updateSettings(it) },
+                            onCredentialsRefreshed = { accountId, refreshedCookie, refreshedToken ->
+                                viewModel.updateAccountCookieSilently(accountId, refreshedCookie, refreshedToken)
                             },
-                            onDismiss = { showOnlineRecords = false }
+                            onShowToast = { msg -> Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show() },
+                            onDismiss = { showServicePortal = false }
                         )
                     }
 
@@ -675,6 +690,17 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
+                    if (showAdvancedSettings) {
+                        AdvancedSettingsHubSheet(
+                            settings = settings,
+                            onUpdateSettings = { viewModel.updateSettings(it) },
+                            onOpenCacheViewer = { showCacheViewer = true },
+                            onClearAllCaches = { viewModel.clearAllDiagnosticCaches() },
+                            onShowToast = { msg -> Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show() },
+                            onDismiss = { showAdvancedSettings = false }
+                        )
+                    }
+
                     if (showCacheViewer) {
                         val requestCacheLogs by viewModel.requestCacheLogs.collectAsStateWithLifecycle()
                         val errorCacheLogs by viewModel.errorCacheLogs.collectAsStateWithLifecycle()
@@ -689,18 +715,6 @@ class MainActivity : ComponentActivity() {
                             onClearCaches = { viewModel.clearAllDiagnosticCaches() },
                             onShowToast = { msg -> Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show() },
                             onDismiss = { showCacheViewer = false }
-                        )
-                    }
-
-                    if (showAdvancedSettings) {
-                        AdvancedSettingsHubSheet(
-                            settings = settings,
-                            onUpdateSettings = { viewModel.updateSettings(it) },
-                            onRunManualSignIn = { viewModel.runManualDailySignIn() },
-                            onOpenCacheViewer = { showCacheViewer = true },
-                            onClearAllCaches = { viewModel.clearAllDiagnosticCaches() },
-                            onShowToast = { msg -> Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show() },
-                            onDismiss = { showAdvancedSettings = false }
                         )
                     }
 
@@ -742,30 +756,6 @@ class MainActivity : ComponentActivity() {
                             onImportBackupFile = { importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
                             onShowToast = { msg -> Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show() },
                             onDismiss = { showBackupSheet = false }
-                        )
-                    }
-
-                    if (showServicePortal) {
-                        CarrierServicePortalSheet(
-                            settings = settings,
-                            accounts = accounts,
-                            activeCarrier = activeAccount?.carrier ?: Carrier.UNICOM,
-                            activeAccountId = activeAccountId,
-                            onUpdateSettings = { viewModel.updateSettings(it) },
-                            onOpenUnicomOnlineRecords = {
-                                val unicomAcc = activeAccount?.takeIf { it.carrier == Carrier.UNICOM }
-                                    ?: accounts.firstOrNull { it.carrier == Carrier.UNICOM }
-                                if (unicomAcc != null) {
-                                    if (unicomAcc.id != activeAccountId) {
-                                        viewModel.selectAccount(unicomAcc.id)
-                                    }
-                                    showOnlineRecords = true
-                                } else {
-                                    Toast.makeText(this@MainActivity, "请先添加联通账号后再查上网记录", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            onShowToast = { msg -> Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show() },
-                            onDismiss = { showServicePortal = false }
                         )
                     }
 

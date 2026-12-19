@@ -19,4 +19,10 @@
     <string name="widget_balance_label">余额</string>
     <string name="widget_dash">-</string>
     <string name="widget_footer_guarding">2TS 实时防跳守护中</string>
+    <string name="notif_speed_placeholder">↓ 0 KB/s</string>
+    <string name="notif_speed_label">实时网速</string>
+    <string name="notif_action_refresh">立即刷新</string>
+    <string name="notif_action_reset">重置跳点</string>
+    <string name="notif_action_window">隐藏悬浮</string>
+    <string name="notif_action_stop">停止监控</string>
 </resources>

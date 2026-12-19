@@ -282,12 +282,15 @@ object FlowCalculator {
     fun formatCompactMb(mb: Double): String {
         if (mb.isNaN() || mb.isInfinite()) return "0M"
         val absMb = abs(mb)
-        return if (absMb >= 1024.0) {
-            String.format(Locale.US, "%.1fG", mb / 1024.0)
-        } else if (absMb >= 100.0) {
-            String.format(Locale.US, "%.0fM", mb)
-        } else {
-            String.format(Locale.US, "%.1fM", mb)
+        return when {
+            absMb >= 1024.0 -> String.format(Locale.US, "%.1fG", mb / 1024.0)
+            absMb >= 100.0 -> String.format(Locale.US, "%.0fM", mb)
+            absMb >= 0.001 && absMb < 0.1 -> {
+                val sign = if (mb < 0.0) "-" else ""
+                val kb = (absMb * 1024.0).toInt().coerceAtLeast(1)
+                "$sign${kb}K"
+            }
+            else -> String.format(Locale.US, "%.1fM", mb)
         }
     }
 

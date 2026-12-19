@@ -14,8 +14,8 @@ android {
         applicationId = "com.iosflow.monitor"
         minSdk = 26
         targetSdk = 35
-        versionCode = 500
-        versionName = "2.67.0"
+        versionCode = 509
+        versionName = "2.73.2"
 
         vectorDrawables {
             useSupportLibrary = true

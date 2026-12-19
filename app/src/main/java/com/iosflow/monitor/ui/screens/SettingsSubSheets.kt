@@ -71,8 +71,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.iosflow.monitor.data.BackupCodec
 import com.iosflow.monitor.data.FlowStorage
 import com.iosflow.monitor.model.AlertMode
@@ -86,8 +84,8 @@ import com.iosflow.monitor.ui.components.IosRowDivider
 import com.iosflow.monitor.ui.components.IosSegmentedControl
 import com.iosflow.monitor.ui.components.IosSwitch
 import com.iosflow.monitor.ui.components.IosTextFieldRow
-import com.iosflow.monitor.ui.theme.ConfigureEdgeToEdgeDialogWindow
-import com.iosflow.monitor.ui.theme.LiquidBackground
+import com.iosflow.monitor.ui.components.LiquidSubPageGlassHeader
+import com.iosflow.monitor.ui.theme.FullScreenSubPageHost
 import com.iosflow.monitor.ui.theme.LocalLiquidColors
 import com.iosflow.monitor.ui.theme.rememberAdaptiveBottomOrImeInset
 import com.iosflow.monitor.ui.theme.rememberAdaptiveTopInset
@@ -111,93 +109,45 @@ internal fun SettingsSubPageScaffold(
     onDismiss: () -> Unit,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val colors = LocalLiquidColors.current
-    val barBg = colors.glassSurfaceStrong.copy(alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.88f))
+    val topInset = rememberAdaptiveTopInset()
+    val bottomInset = rememberAdaptiveBottomOrImeInset()
+    val topHeaderHeight = if (tabs.isNotEmpty()) topInset + 96.dp else topInset + 56.dp
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
-    ) {
-        ConfigureEdgeToEdgeDialogWindow(allowImeResize = true)
-        val topInset = rememberAdaptiveTopInset()
-        val bottomInset = rememberAdaptiveBottomOrImeInset()
-
-        LiquidBackground(modifier = Modifier.fillMaxSize()) {
-            Column(
-                modifier = Modifier.fillMaxSize()
-            ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(barBg)
-                    .padding(top = topInset)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp)
-                        .padding(horizontal = 16.dp)
-                ) {
-                    Text(
-                        text = "返回",
-                        color = SubBlue,
-                        fontSize = 16.sp,
-                        modifier = Modifier
-                            .align(Alignment.CenterStart)
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable(onClick = onDismiss)
-                            .padding(vertical = 6.dp, horizontal = 4.dp)
-                    )
-                    Text(
-                        text = title,
-                        color = colors.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .padding(horizontal = 64.dp)
-                    )
-                }
-                if (tabs.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
-                    ) {
+    FullScreenSubPageHost(
+        onDismiss = onDismiss,
+        overlayHeader = {
+            LiquidSubPageGlassHeader(
+                title = title,
+                backText = "返回",
+                onBack = onDismiss,
+                modifier = Modifier.align(Alignment.TopCenter),
+                bottomExtraContent = if (tabs.isNotEmpty()) {
+                    {
                         IosSegmentedControl(
                             items = tabs,
                             selectedIndex = selectedTab.coerceIn(0, tabs.lastIndex),
                             onSelect = onSelectTab
                         )
                     }
-                }
-                HorizontalDivider(thickness = 0.5.dp, color = colors.dividerColor)
-            }
-
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(
-                    start = 16.dp,
-                    end = 16.dp,
-                    top = 14.dp,
-                    bottom = bottomInset + 28.dp
-                ),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                item {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                        content = content
-                    )
-                }
-            }
+                } else null
+            )
+        }
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = topHeaderHeight + 12.dp,
+                bottom = bottomInset + 28.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            item {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    content = content
+                )
             }
         }
     }
@@ -207,7 +157,6 @@ internal fun SettingsSubPageScaffold(
 fun AdvancedSettingsHubSheet(
     settings: MonitorSettings,
     onUpdateSettings: ((MonitorSettings) -> MonitorSettings) -> Unit,
-    onRunManualSignIn: () -> Unit,
     onOpenCacheViewer: () -> Unit,
     onClearAllCaches: () -> Unit,
     onShowToast: (String) -> Unit,
@@ -280,7 +229,7 @@ fun AdvancedSettingsHubSheet(
                 }
 
                 IosGroupedSection(
-                    title = "话费/积分限频与每日签到",
+                    title = "话费与积分查询限频",
                     footer = "开启限频后，后台轮询每 30 分钟顺带查一次话费与积分（手动点「刷新」不受限）。"
                 ) {
                     IosRow(
@@ -346,30 +295,6 @@ fun AdvancedSettingsHubSheet(
                             }
                         )
                     }
-                    IosRowDivider()
-                    IosRow(
-                        icon = Icons.Rounded.Refresh,
-                        iconTint = SubOrange,
-                        title = "联通每日自动签到",
-                        subtitle = "每日首次刷新联通账号时自动执行一次手厅签到",
-                        trailingContent = {
-                            IosSwitch(
-                                checked = settings.autoDailySignEnabled,
-                                onCheckedChange = { checked ->
-                                    onUpdateSettings { it.copy(autoDailySignEnabled = checked) }
-                                }
-                            )
-                        }
-                    )
-                    IosRowDivider()
-                    IosRow(
-                        icon = Icons.Rounded.AutoAwesome,
-                        iconTint = SubGreen,
-                        title = "立即执行一次联通签到",
-                        subtitle = "直接调用联通官方 daySign 接口并弹出今日结果",
-                        showChevron = true,
-                        onClick = onRunManualSignIn
-                    )
                 }
             }
 
@@ -415,14 +340,21 @@ fun AdvancedSettingsHubSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "IP 查询源 (5 源自动容灾)",
+                            text = "IP 查询源 (4 源 JSON 极速容灾)",
                             color = colors.textPrimary,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Medium
                         )
+                        val normalizedIpIdx = when (settings.ipSourceIndex) {
+                            1 -> 1 // 太平洋
+                            2 -> 2 // B站
+                            3 -> 3 // IPIP
+                            4 -> 2 // 兼容旧版 B站 索引
+                            else -> 0
+                        }
                         IosSegmentedControl(
-                            items = remember { listOf("自动", "IP138", "太平洋", "IPIP", "B站") },
-                            selectedIndex = settings.ipSourceIndex.coerceIn(0, 4),
+                            items = remember { listOf("自动", "太平洋", "B站", "IPIP") },
+                            selectedIndex = normalizedIpIdx,
                             onSelect = { idx ->
                                 ExitIpResolver.invalidateCache()
                                 onUpdateSettings { it.copy(ipSourceIndex = idx) }
@@ -469,7 +401,7 @@ fun AdvancedSettingsHubSheet(
 
                 IosGroupedSection(
                     title = "网络与每日自动重置",
-                    footer = "息屏轮询策略已统一整合至「悬浮窗 → 显示与交互细节 → 息屏省电策略」。"
+                    footer = "息屏轮询策略已统一整合至「监控 → 显示与交互细节 → 息屏省电策略」。"
                 ) {
                     IosRow(
                         icon = Icons.Rounded.WifiOff,
@@ -490,7 +422,7 @@ fun AdvancedSettingsHubSheet(
                         icon = Icons.Rounded.Refresh,
                         iconTint = SubIndigo,
                         title = "每日零点自动重置跳值基准",
-                        subtitle = "跨天首次刷新自动重建今日跳点基准、限频与签到状态",
+                        subtitle = "跨天首次刷新自动重建今日跳点基准与余额积分限频状态",
                         trailingContent = {
                             IosSwitch(
                                 checked = settings.dailyAutoResetBaseline,
@@ -636,6 +568,7 @@ fun AlertAndNotificationSheet(
     var thresholdText by remember { mutableStateOf(formatMonitorDecimalSetting(settings.alertThresholdMb)) }
     var stepText by remember { mutableStateOf(formatMonitorDecimalSetting(settings.alertThresholdStepMb)) }
     var lowQuotaText by remember { mutableStateOf(formatMonitorDecimalSetting(settings.lowQuotaAlertMb)) }
+    var dailyLimitText by remember { mutableStateOf(formatMonitorDecimalSetting(settings.dailyUsageLimitMb)) }
 
     LaunchedEffect(settings.alertThresholdMb) {
         val parsed = if (thresholdText.isEmpty()) 0.0 else thresholdText.toDoubleOrNull()
@@ -653,6 +586,12 @@ fun AlertAndNotificationSheet(
         val parsed = if (lowQuotaText.isEmpty()) 0.0 else lowQuotaText.toDoubleOrNull()
         if (parsed != settings.lowQuotaAlertMb) {
             lowQuotaText = formatMonitorDecimalSetting(settings.lowQuotaAlertMb)
+        }
+    }
+    LaunchedEffect(settings.dailyUsageLimitMb) {
+        val parsed = if (dailyLimitText.isEmpty()) 0.0 else dailyLimitText.toDoubleOrNull()
+        if (parsed != settings.dailyUsageLimitMb) {
+            dailyLimitText = formatMonitorDecimalSetting(settings.dailyUsageLimitMb)
         }
     }
 
@@ -923,6 +862,51 @@ fun AlertAndNotificationSheet(
                     trailing = { Text("MB", color = colors.textSecondary, fontSize = 14.sp) }
                 )
                 IosRowDivider()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("每日通用流量红线预警 (MB, 0=关闭)", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(0.0 to "关闭", 500.0 to "500M", 1024.0 to "1G", 3072.0 to "3G").forEach { (value, label) ->
+                            val selected = settings.dailyUsageLimitMb == value
+                            Text(
+                                text = label,
+                                color = if (selected) Color.White else SubBlue,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) SubBlue else SubBlue.copy(alpha = 0.12f))
+                                    .clickable {
+                                        dailyLimitText = if (value == 0.0) "0" else value.toInt().toString()
+                                        onUpdateSettings { it.copy(dailyUsageLimitMb = value) }
+                                    }
+                                    .padding(vertical = 7.dp),
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
+                IosRowDivider()
+                IosTextFieldRow(
+                    label = "日预算上限",
+                    value = dailyLimitText,
+                    onValueChange = { raw ->
+                        val filtered = raw.filter { it.isDigit() || it == '.' }.take(7)
+                        dailyLimitText = filtered
+                        val parsed = if (filtered.isEmpty()) 0.0 else filtered.toDoubleOrNull()
+                        if (parsed != null) onUpdateSettings { it.copy(dailyUsageLimitMb = parsed.coerceAtLeast(0.0)) }
+                    },
+                    placeholder = "0 表示关闭",
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    trailing = { Text("MB", color = colors.textSecondary, fontSize = 14.sp) }
+                )
+                IosRowDivider()
                 IosRow(
                     icon = Icons.Rounded.SignalCellularOff,
                     iconTint = SubRed,
@@ -955,9 +939,46 @@ fun AlertAndNotificationSheet(
             }
         } else {
             IosGroupedSection(
-                title = "常驻通知栏文案与按钮",
-                footer = "通知栏最多显示 3 个快捷动作按钮；开启「高优先级置顶」使用独立静音渠道，不会每次刷新响铃震动。"
+                title = "状态栏与通知中心仪表盘",
+                footer = "四宫格流量仪表盘支持全部 4 个快捷按钮，且自动适配系统深浅色模式；开启「自定义通知栏流量文案」后将切换为纯文本模板。"
             ) {
+                IosRow(
+                    icon = Icons.Rounded.NotificationsActive,
+                    iconTint = SubGreen,
+                    title = "通知中心四宫格流量仪表盘",
+                    subtitle = "展开通知中心直接展示余量/跳点/免流/网速四宫格卡片",
+                    trailingContent = {
+                        IosSwitch(
+                            checked = settings.richNotificationCardEnabled && !settings.customNotificationEnabled,
+                            onCheckedChange = { checked ->
+                                onUpdateSettings {
+                                    if (checked) {
+                                        it.copy(richNotificationCardEnabled = true, customNotificationEnabled = false)
+                                    } else {
+                                        it.copy(richNotificationCardEnabled = false)
+                                    }
+                                }
+                            }
+                        )
+                    }
+                )
+                IosRowDivider()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("状态栏实时图标数值", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    IosSegmentedControl(
+                        items = listOf("网速", "跳点", "余量", "免流", "图标"),
+                        selectedIndex = settings.statusBarIconMode.coerceIn(0, 4),
+                        onSelect = { idx ->
+                            onUpdateSettings { it.copy(statusBarIconMode = idx) }
+                        }
+                    )
+                }
+                IosRowDivider()
                 IosRow(
                     icon = Icons.Rounded.NotificationsActive,
                     iconTint = SubBlue,

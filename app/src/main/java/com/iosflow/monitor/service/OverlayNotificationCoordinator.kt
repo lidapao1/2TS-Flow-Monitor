@@ -6,7 +6,10 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.view.View
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.iosflow.monitor.AlertDialogActivity
 import com.iosflow.monitor.MainActivity
 import com.iosflow.monitor.R
@@ -45,9 +48,24 @@ internal class OverlayNotificationCoordinator(
     private var hasAlertedLowQuota = false
     private var lastLowQuotaAccountId = ""
     private var lastLowQuotaThreshold = 0.0
+    private var lastDailyLimitAlertDateKey = ""
+    private var lastDailyLimitAccountId = ""
+    private var lastDailyLimitValueMb = 0.0
     private val lastWebhookPushByKey = ConcurrentHashMap<String, Long>()
 
     fun createNotificationChannels() {
+        val minChannel = NotificationChannel(
+            CHANNEL_ID_MIN,
+            "2TS 悬浮窗(静默隐藏状态栏)",
+            NotificationManager.IMPORTANCE_MIN
+        ).apply {
+            description = "仅桌面悬浮窗模式下隐藏顶部状态栏图标并折叠后台通知"
+            setShowBadge(false)
+            enableLights(false)
+            enableVibration(false)
+        }
+        notificationManager.createNotificationChannel(minChannel)
+
         val channel = NotificationChannel(
             CHANNEL_ID,
             "2TS 悬浮窗",
@@ -72,6 +90,19 @@ internal class OverlayNotificationCoordinator(
             enableVibration(false)
         }
         notificationManager.createNotificationChannel(highChannel)
+
+        val liveStatusChannel = NotificationChannel(
+            CHANNEL_ID_STATUS_LIVE,
+            "2TS 状态栏实时指标与通知仪表盘",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            description = "在顶部状态栏显示实时网速/跳点/余量并在通知中心展示四宫格仪表盘（全程静音无震动）"
+            setShowBadge(false)
+            setSound(null, null)
+            enableLights(false)
+            enableVibration(false)
+        }
+        notificationManager.createNotificationChannel(liveStatusChannel)
 
         val alertChannel = NotificationChannel(
             FloatWindowService.ALERT_CHANNEL_ID,
@@ -223,7 +254,7 @@ internal class OverlayNotificationCoordinator(
                     append(RedactedLogFormatter.redact(err).take(28))
                 } else if (snapshot != null) {
                     append(" · 更新于 ")
-                    append(FlowCalculator.formatDurationSince(snapshot.queryTimeMillis))
+                    append(formatClockHm(snapshot.queryTimeMillis))
                 }
             }
         }
@@ -268,19 +299,75 @@ internal class OverlayNotificationCoordinator(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val resolvedChannelId = if (settings.notificationHighPriority) CHANNEL_ID_HIGH else CHANNEL_ID
-        val resolvedPriority = if (settings.notificationHighPriority) {
-            NotificationCompat.PRIORITY_DEFAULT
+        val isOverlayOnlyMinimal = settings.monitorDisplayMode == MonitorSettings.DISPLAY_OVERLAY_ONLY
+        val dynamicIconPair = if (!isOverlayOnlyMinimal &&
+            settings.statusBarIconMode != MonitorSettings.STATUS_ICON_WATERDROP
+        ) {
+            StatusBarIconRenderer.getOrCreateIcon(
+                mode = settings.statusBarIconMode,
+                downBps = liveDownBps,
+                upBps = liveUpBps,
+                snapshot = snapshot,
+                diff = diff,
+                includePublicFree = settings.includePublicFreeInDelta
+            )
         } else {
-            NotificationCompat.PRIORITY_LOW
+            null
         }
 
+        val wantsProminentStatusIcon = dynamicIconPair != null ||
+            settings.notificationHighPriority ||
+            settings.monitorDisplayMode == MonitorSettings.DISPLAY_STATUS_NOTIFICATION_ONLY
+        val resolvedChannelId = when {
+            isOverlayOnlyMinimal -> CHANNEL_ID_MIN
+            dynamicIconPair != null -> CHANNEL_ID_STATUS_LIVE
+            wantsProminentStatusIcon -> CHANNEL_ID_HIGH
+            else -> CHANNEL_ID
+        }
+        val resolvedPriority = when {
+            isOverlayOnlyMinimal -> NotificationCompat.PRIORITY_MIN
+            wantsProminentStatusIcon -> NotificationCompat.PRIORITY_DEFAULT
+            else -> NotificationCompat.PRIORITY_LOW
+        }
+
+        val fixedWhenMs = snapshot?.queryTimeMillis?.takeIf { it > 0L } ?: serviceStartMillis.coerceAtLeast(1L)
+        val shortChipText = if (!isOverlayOnlyMinimal &&
+            settings.statusBarIconMode != MonitorSettings.STATUS_ICON_WATERDROP
+        ) {
+            buildShortStatusChipText(
+                mode = settings.statusBarIconMode,
+                downBps = liveDownBps,
+                upBps = liveUpBps,
+                snapshot = snapshot,
+                diff = diff,
+                includePublicFree = settings.includePublicFreeInDelta
+            )
+        } else {
+            ""
+        }
         val builder = NotificationCompat.Builder(context, resolvedChannelId)
-            .setSmallIcon(R.drawable.ic_stat_2ts)
+            .apply {
+                if (dynamicIconPair != null) {
+                    setSmallIcon(dynamicIconPair.first)
+                } else {
+                    setSmallIcon(R.drawable.ic_stat_2ts)
+                }
+                if (isOverlayOnlyMinimal) {
+                    setSilent(true)
+                }
+                if (shortChipText.isNotEmpty() && android.os.Build.VERSION.SDK_INT >= 36) {
+                    addExtras(android.os.Bundle().apply {
+                        putCharSequence("android.shortCriticalText", shortChipText)
+                    })
+                }
+            }
             .setContentTitle(title)
             .setContentText(contentText)
+            .setWhen(fixedWhenMs)
+            .setShowWhen(!isOverlayOnlyMinimal)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setPriority(resolvedPriority)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .apply {
@@ -289,26 +376,163 @@ internal class OverlayNotificationCoordinator(
                 }
             }
 
-        var actionCount = 0
-        if (settings.notificationShowRefreshBtn && actionCount < 3) {
-            builder.addAction(0, "立即刷新", refreshNowIntent)
-            actionCount++
+        val useRichDashboard = !isOverlayOnlyMinimal &&
+            settings.richNotificationCardEnabled &&
+            !settings.customNotificationEnabled
+
+        var richSig = "plain"
+        if (useRichDashboard) {
+            val dominantUp = liveUpBps > liveDownBps && liveUpBps >= 2048L
+            val speedArrowText = if (dominantUp) {
+                "↑ ${formatCompactTransferRate(liveUpBps)}"
+            } else {
+                "↓ ${formatCompactTransferRate(liveDownBps)}"
+            }
+            val speedCompactNoSpace = if (dominantUp) {
+                "↑${formatPillTransferRate(liveUpBps)}"
+            } else {
+                "↓${formatPillTransferRate(liveDownBps)}"
+            }
+
+            val quotaDisplay = snapshot?.let { FlowCalculator.resolvePrimaryQuotaDisplay(it) }
+            val jumpMb = (diff?.jumpFromBaselineMb ?: 0.0).coerceAtLeast(0.0)
+            val directDelta = diff?.directDeltaFromBaselineMb ?: 0.0
+            val pubDelta = if (settings.includePublicFreeInDelta) (diff?.publicFreeDeltaFromBaselineMb ?: 0.0) else 0.0
+            val freeDeltaMb = (directDelta + pubDelta).coerceAtLeast(0.0)
+            val jumpStr = FlowCalculator.formatCompactMb(jumpMb)
+            val freeStr = FlowCalculator.formatCompactMb(freeDeltaMb)
+            val remainLabel = quotaDisplay?.label ?: "通余"
+            val remainVal = quotaDisplay?.valueText ?: "--"
+            val clockHm = snapshot?.let { formatClockHm(it.queryTimeMillis) }.orEmpty()
+
+            val collapsedTitle = if (snapshot != null) {
+                "${snapshot.carrier.shortName} · $remainLabel $remainVal"
+            } else {
+                account?.let { "${it.carrier.shortName} · 等待流量刷新" } ?: "2TS 实时流量监控"
+            }
+            val err = storage.lastQueryError.value
+            val collapsedSub = if (!err.isNullOrBlank()) {
+                "跳 $jumpStr · ⚠️ ${RedactedLogFormatter.redact(err).take(24)}"
+            } else if (snapshot != null) {
+                "跳 $jumpStr · 免 $freeStr · ${netEnv.shortBadge} · $clockHm"
+            } else {
+                "${netEnv.shortBadge} · 正在同步运营商套餐账单"
+            }
+
+            val collapsedViews = RemoteViews(context.packageName, R.layout.notification_monitor_collapsed).apply {
+                setTextViewText(R.id.notif_collapsed_title, collapsedTitle)
+                setTextViewText(R.id.notif_collapsed_speed, speedArrowText)
+                setTextViewText(R.id.notif_collapsed_sub, collapsedSub)
+            }
+
+            val accLabel = RedactedLogFormatter.redact(
+                account?.name?.takeIf { it.isNotBlank() }
+                    ?: snapshot?.carrier?.displayName
+                    ?: "2TS"
+            )
+            val planLabel = snapshot?.packageName?.takeIf { it.isNotBlank() }?.let {
+                RedactedLogFormatter.redact(it).take(14)
+            }
+            val expHeader = if (!planLabel.isNullOrBlank()) "$accLabel · $planLabel" else accLabel
+            val expMeta = when {
+                isRefreshingNow && snapshot == null -> "${netEnv.shortBadge} · 刷新中…"
+                snapshot != null -> "${netEnv.shortBadge} · $clockHm"
+                else -> netEnv.shortBadge
+            }
+            val expSummary = if (!err.isNullOrBlank()) {
+                "⚠️ ${RedactedLogFormatter.redact(err).take(38)}"
+            } else if (snapshot != null) {
+                val monthFree = (snapshot.directUsedMb + snapshot.publicFreeUsedMb).coerceAtLeast(0.0)
+                val daysLeft = FlowCalculator.computeDaysLeftInBillingCycle(settings.billingCycleDay).coerceAtLeast(1)
+                buildString {
+                    append("月用 ")
+                    append(FlowCalculator.formatCompactMb(snapshot.totalUsedMb))
+                    append(" · 月免 ")
+                    append(FlowCalculator.formatCompactMb(monthFree))
+                    if (quotaDisplay?.label == "通余" && snapshot.domesticRemainMb > 0.0) {
+                        val dailyAllowanceMb = snapshot.domesticRemainMb / daysLeft.toDouble()
+                        append(" · 账期余")
+                        append(daysLeft)
+                        append("天(日均")
+                        append(FlowCalculator.formatCompactMb(dailyAllowanceMb))
+                        append(")")
+                    }
+                }
+            } else {
+                "点击卡片打开 2TS 主界面，或点击下方按钮快捷操作"
+            }
+
+            val jumpColor = ContextCompat.getColor(
+                context,
+                if (jumpMb > 0.01) R.color.notif_accent_orange else R.color.notif_accent_green
+            )
+            val remainColor = ContextCompat.getColor(
+                context,
+                if (quotaDisplay?.isDepleted == true) R.color.notif_action_danger_text else R.color.notif_accent_blue
+            )
+            val showWindowToggle = settings.notificationShowWindowBtn && settings.showsDesktopOverlay
+            val windowBtnText = if (overlayHiddenByNotification) "显示悬浮" else "隐藏悬浮"
+            val anyActionVisible = settings.notificationShowRefreshBtn ||
+                settings.notificationShowResetBtn ||
+                showWindowToggle ||
+                settings.notificationShowStopBtn
+
+            val expandedViews = RemoteViews(context.packageName, R.layout.notification_monitor_expanded).apply {
+                setTextViewText(R.id.notif_exp_header, expHeader)
+                setTextViewText(R.id.notif_exp_meta, expMeta)
+                setTextViewText(R.id.notif_exp_remain_label, if (remainLabel == "通余") "通用余量" else "通用已用")
+                setTextViewText(R.id.notif_exp_remain_val, remainVal)
+                setTextColor(R.id.notif_exp_remain_val, remainColor)
+                setTextViewText(R.id.notif_exp_jump_val, jumpStr)
+                setTextColor(R.id.notif_exp_jump_val, jumpColor)
+                setTextViewText(R.id.notif_exp_free_val, freeStr)
+                setTextViewText(R.id.notif_exp_speed_val, speedCompactNoSpace)
+                setTextViewText(R.id.notif_exp_summary, expSummary)
+
+                setViewVisibility(R.id.notif_exp_actions_row, if (anyActionVisible) View.VISIBLE else View.GONE)
+                setViewVisibility(R.id.notif_btn_refresh, if (settings.notificationShowRefreshBtn) View.VISIBLE else View.GONE)
+                setOnClickPendingIntent(R.id.notif_btn_refresh, refreshNowIntent)
+
+                setViewVisibility(R.id.notif_btn_reset, if (settings.notificationShowResetBtn) View.VISIBLE else View.GONE)
+                setOnClickPendingIntent(R.id.notif_btn_reset, resetIntent)
+
+                setViewVisibility(R.id.notif_btn_window, if (showWindowToggle) View.VISIBLE else View.GONE)
+                setTextViewText(R.id.notif_btn_window, windowBtnText)
+                setOnClickPendingIntent(R.id.notif_btn_window, toggleWindowIntent)
+
+                setViewVisibility(R.id.notif_btn_stop, if (settings.notificationShowStopBtn) View.VISIBLE else View.GONE)
+                setOnClickPendingIntent(R.id.notif_btn_stop, stopIntent)
+            }
+
+            builder.setStyle(NotificationCompat.DecoratedCustomViewStyle())
+            builder.setCustomContentView(collapsedViews)
+            builder.setCustomBigContentView(expandedViews)
+            richSig = "rich|$collapsedTitle|$collapsedSub|$speedArrowText|$expMeta|$expSummary|$showWindowToggle|$windowBtnText"
+        } else {
+            var actionCount = 0
+            if (settings.notificationShowRefreshBtn && actionCount < 3) {
+                builder.addAction(0, "立即刷新", refreshNowIntent)
+                actionCount++
+            }
+            if (settings.notificationShowResetBtn && actionCount < 3) {
+                builder.addAction(0, "重置跳值", resetIntent)
+                actionCount++
+            }
+            if (settings.notificationShowWindowBtn && settings.showsDesktopOverlay && actionCount < 3) {
+                builder.addAction(0, if (overlayHiddenByNotification) "显示悬浮窗" else "隐藏悬浮窗", toggleWindowIntent)
+                actionCount++
+            }
+            if (settings.notificationShowStopBtn && actionCount < 3) {
+                builder.addAction(0, "停止监控", stopIntent)
+                actionCount++
+            }
         }
-        if (settings.notificationShowResetBtn && actionCount < 3) {
-            builder.addAction(0, "重置跳值", resetIntent)
-            actionCount++
-        }
-        if (settings.notificationShowWindowBtn && actionCount < 3) {
-            builder.addAction(0, if (overlayHiddenByNotification) "显示悬浮窗" else "隐藏悬浮窗", toggleWindowIntent)
-            actionCount++
-        }
-        if (settings.notificationShowStopBtn && actionCount < 3) {
-            builder.addAction(0, "关闭悬浮窗", stopIntent)
-            actionCount++
-        }
+        val iconSig = dynamicIconPair?.second ?: "waterdrop"
         val actionsSig = "${settings.notificationShowRefreshBtn}|${settings.notificationShowResetBtn}|" +
-            "${settings.notificationShowWindowBtn}|${settings.notificationShowStopBtn}|$overlayHiddenByNotification"
-        val signature = "$resolvedChannelId|$title|$contentText|$actionsSig"
+            "${settings.notificationShowWindowBtn}|${settings.notificationShowStopBtn}|" +
+            "${settings.monitorDisplayMode}|$overlayHiddenByNotification"
+        val textSig = if (useRichDashboard) richSig else "plain|$title|$contentText"
+        val signature = "$resolvedChannelId|$iconSig|$shortChipText|$textSig|$actionsSig"
         return builder.build() to signature
     }
 
@@ -503,6 +727,51 @@ internal class OverlayNotificationCoordinator(
         )
     }
 
+    fun evaluateDailyUsageAlert(snapshot: FlowSnapshot) {
+        val settings = storage.settings.value
+        val limitMb = settings.dailyUsageLimitMb
+        if (limitMb <= 0.0 || limitMb.isNaN() || limitMb.isInfinite()) return
+        val todayKey = FlowStorage.formatDateKey(System.currentTimeMillis())
+        val todayStat = storage.dailyStatsByAccount.value[snapshot.accountId]
+            ?.firstOrNull { it.dateKey == todayKey } ?: return
+        if (todayStat.domesticDeltaMb < limitMb) return
+        if (lastDailyLimitAlertDateKey == todayKey &&
+            lastDailyLimitAccountId == snapshot.accountId &&
+            lastDailyLimitValueMb == limitMb
+        ) {
+            return
+        }
+        lastDailyLimitAlertDateKey = todayKey
+        lastDailyLimitAccountId = snapshot.accountId
+        lastDailyLimitValueMb = limitMb
+
+        val openPi = PendingIntent.getActivity(
+            context,
+            209,
+            Intent(context, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(context, FloatWindowService.ALERT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_2ts)
+            .setContentTitle("${snapshot.carrier.shortName} 今日通用流量超限提醒")
+            .setContentText(
+                "今日已消耗通用 ${FlowCalculator.formatMb(todayStat.domesticDeltaMb)}（超出日预算 ${FlowCalculator.formatMb(limitMb)}）"
+            )
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .build()
+        runCatching { notificationManager.notify(DAILY_LIMIT_NOTIFICATION_ID, notif) }
+        dispatchRemoteWebhookAsync(
+            eventKey = "daily_limit_${snapshot.accountId}_$todayKey",
+            title = "${snapshot.carrier.shortName} 今日通用流量超限",
+            body = "今日通用消耗 ${FlowCalculator.formatMb(todayStat.domesticDeltaMb)}，已超过日预算 ${FlowCalculator.formatMb(limitMb)}。",
+            cooldownMs = 3600_000L
+        )
+    }
+
     internal data class ThresholdTrackerState(
         val accountId: String,
         val baselineTime: Long,
@@ -517,11 +786,86 @@ internal class OverlayNotificationCoordinator(
     )
 
     companion object {
+        const val CHANNEL_ID_MIN = "flow_overlay_min_channel"
         const val CHANNEL_ID = "flow_overlay_channel"
         const val CHANNEL_ID_HIGH = "flow_overlay_high_channel"
+        const val CHANNEL_ID_STATUS_LIVE = "flow_status_live_v2"
         const val NOTIFICATION_ID = 2001
         private const val VPN_DROP_NOTIFICATION_ID = 2012
         private const val LOW_QUOTA_NOTIFICATION_ID = 2013
+        private const val DAILY_LIMIT_NOTIFICATION_ID = 2014
+
+        private val CLOCK_HM_FMT: java.time.format.DateTimeFormatter =
+            java.time.format.DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.US)
+
+        private fun formatClockHm(millis: Long): String {
+            if (millis <= 0L) return "--:--"
+            return java.time.Instant.ofEpochMilli(millis)
+                .atZone(java.time.ZoneId.systemDefault())
+                .format(CLOCK_HM_FMT)
+        }
+
+        internal fun buildShortStatusChipText(
+            mode: Int,
+            downBps: Long,
+            upBps: Long,
+            snapshot: FlowSnapshot?,
+            diff: com.iosflow.monitor.model.FlowDiff?,
+            includePublicFree: Boolean
+        ): String {
+            return when (mode) {
+                MonitorSettings.STATUS_ICON_SPEED -> {
+                    val bps = maxOf(downBps, upBps).coerceAtLeast(0L)
+                    if (bps < 512L) "" else formatPillTransferRate(bps).take(7)
+                }
+                MonitorSettings.STATUS_ICON_JUMP -> {
+                    val jumpMb = (diff?.jumpFromBaselineMb ?: 0.0).coerceAtLeast(0.0)
+                    "跳${FlowCalculator.formatCompactMb(jumpMb)}".take(7)
+                }
+                MonitorSettings.STATUS_ICON_REMAIN -> {
+                    val q = snapshot?.let { FlowCalculator.resolvePrimaryQuotaDisplay(it) }
+                    q?.valueText?.take(7).orEmpty()
+                }
+                MonitorSettings.STATUS_ICON_FREE -> {
+                    val direct = diff?.directDeltaFromBaselineMb ?: 0.0
+                    val pub = if (includePublicFree) (diff?.publicFreeDeltaFromBaselineMb ?: 0.0) else 0.0
+                    val freeMb = (direct + pub).coerceAtLeast(0.0)
+                    "免${FlowCalculator.formatCompactMb(freeMb)}".take(7)
+                }
+                else -> ""
+            }
+        }
+
+        internal fun formatPillTransferRate(bytesPerSec: Long): String {
+            val safe = bytesPerSec.coerceAtLeast(0L)
+            if (safe < 512L) return "0K/s"
+            val kb = safe / 1024.0
+            if (kb < 1000.0) {
+                return String.format(java.util.Locale.US, "%.0fK/s", kb.coerceAtLeast(1.0))
+            }
+            val mb = kb / 1024.0
+            return if (mb < 100.0) {
+                String.format(java.util.Locale.US, "%.1fM/s", mb)
+            } else {
+                String.format(java.util.Locale.US, "%.0fM/s", mb)
+            }
+        }
+
+        internal fun formatCompactTransferRate(bytesPerSec: Long, spaceBeforeUnit: Boolean = true): String {
+            val safe = bytesPerSec.coerceAtLeast(0L)
+            val sep = if (spaceBeforeUnit) " " else ""
+            if (safe < 512L) return "0${sep}KB/s"
+            val kb = safe / 1024.0
+            if (kb < 1000.0) {
+                return String.format(java.util.Locale.US, "%.0f%sKB/s", kb.coerceAtLeast(1.0), sep)
+            }
+            val mb = kb / 1024.0
+            return if (mb < 100.0) {
+                String.format(java.util.Locale.US, "%.1f%sMB/s", mb, sep)
+            } else {
+                String.format(java.util.Locale.US, "%.0f%sMB/s", mb, sep)
+            }
+        }
 
         internal fun computeThresholdDecision(
             accountId: String,

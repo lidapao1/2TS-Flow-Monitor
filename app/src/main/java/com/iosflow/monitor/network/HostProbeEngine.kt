@@ -146,24 +146,44 @@ internal object HostProbeEngine {
             newCall.execute().use { resp ->
                 val ms = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
                 val srv = resp.header("Server").orEmpty()
-                val msg = buildString {
-                    append("HTTP ${resp.code} (${ms} ms)")
-                    if (resp.code == 204 || resp.code == 200 || resp.code in 300..308) {
-                        append(" · 伪装头放行")
-                    } else {
-                        append(" · 响应拦截/拒绝")
-                    }
-                    if (srv.isNotBlank()) append(" · $srv")
-                }
-                (resp.code == 204 || resp.code in 200..399) to msg
+                val loc = resp.header("Location").orEmpty()
+                interpretSpoofProbeHttpResponse(
+                    code = resp.code,
+                    rttMs = ms,
+                    serverHeader = srv,
+                    locationHeader = loc
+                )
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            false to "伪装请求失败：${e.message ?: e.javaClass.simpleName}"
+            false to "网关阻断或连接重置：${e.message ?: e.javaClass.simpleName}"
         } finally {
             call?.let { activeCalls -= it }
         }
+    }
+
+    internal fun interpretSpoofProbeHttpResponse(
+        code: Int,
+        rttMs: Long,
+        serverHeader: String,
+        locationHeader: String = ""
+    ): Pair<Boolean, String> {
+        val srvTail = if (serverHeader.isNotBlank()) " · $serverHeader" else ""
+        val isCarrierPortalHijack = code in 300..308 &&
+            (locationHeader.contains("10086.cn", ignoreCase = true) ||
+                locationHeader.contains("10010.com", ignoreCase = true) ||
+                locationHeader.contains("189.cn", ignoreCase = true))
+        if (isCarrierPortalHijack) {
+            return false to "HTTP $code ($rttMs ms) · 运营商网关重定向拦截$srvTail"
+        }
+        if (code == 204 || code in 200..299 || code in 300..308) {
+            return true to "HTTP $code ($rttMs ms) · 代理已接管并放行伪装头$srvTail"
+        }
+        if (code == 400 || code == 403 || code == 404) {
+            return true to "HTTP $code ($rttMs ms) · 运营商80端口未阻断伪装头（直达源站，开免流代理后即可接管）$srvTail"
+        }
+        return false to "HTTP $code ($rttMs ms) · 响应异常拦截$srvTail"
     }
 
     suspend fun probeSingleHost(host: String, activeCalls: MutableList<Call>): HostProbeItemState {

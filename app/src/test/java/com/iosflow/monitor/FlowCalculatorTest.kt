@@ -90,6 +90,7 @@ class FlowCalculatorTest {
     @Test
     fun formatCompactMb_scalesMbAndGbCleanly() {
         assertEquals("0.0M", FlowCalculator.formatCompactMb(0.0))
+        assertEquals("10K", FlowCalculator.formatCompactMb(0.01))
         assertEquals("141M", FlowCalculator.formatCompactMb(140.84))
         assertEquals("2.5G", FlowCalculator.formatCompactMb(2560.0))
     }

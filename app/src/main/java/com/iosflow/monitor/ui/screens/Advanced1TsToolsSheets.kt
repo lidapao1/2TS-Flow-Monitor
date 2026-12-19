@@ -2,12 +2,17 @@ package com.iosflow.monitor.ui.screens
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,6 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -33,22 +39,28 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,12 +73,12 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.iosflow.monitor.data.BackupCodec
 import com.iosflow.monitor.data.FlowCalculator
 import com.iosflow.monitor.model.CachedLogEntry
@@ -76,17 +88,24 @@ import com.iosflow.monitor.model.CustomServiceLink
 import com.iosflow.monitor.model.FlowDiff
 import com.iosflow.monitor.model.FlowSnapshot
 import com.iosflow.monitor.model.MonitorSettings
+import com.iosflow.monitor.network.CarrierServiceCatalog
+import com.iosflow.monitor.network.CarrierServiceCatalog.NativeToolAction
 import com.iosflow.monitor.network.RedactedLogFormatter
+import com.iosflow.monitor.network.UnicomClient
 import com.iosflow.monitor.ui.components.IosGroupedSection
 import com.iosflow.monitor.ui.components.IosRow
 import com.iosflow.monitor.ui.components.IosRowDivider
 import com.iosflow.monitor.ui.components.IosSegmentedControl
 import com.iosflow.monitor.ui.components.LiquidGlassCard
-import com.iosflow.monitor.ui.theme.LiquidBackground
-import com.iosflow.monitor.ui.theme.ConfigureEdgeToEdgeDialogWindow
+import com.iosflow.monitor.ui.components.LiquidRealGlassBox
+import com.iosflow.monitor.ui.components.LiquidSubPageGlassHeader
+import com.iosflow.monitor.ui.theme.FullScreenSubPageHost
 import com.iosflow.monitor.ui.theme.LocalLiquidColors
 import com.iosflow.monitor.ui.theme.rememberAdaptiveBottomOrImeInset
 import com.iosflow.monitor.ui.theme.rememberAdaptiveTopInset
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -113,94 +132,62 @@ fun CacheLogViewerSheet(
     val clipboard = LocalClipboardManager.current
     var tabIdx by remember { mutableIntStateOf(0) } // 0=流量快照 1=请求日志 2=错误日志
 
-    val barBg = colors.glassSurfaceStrong.copy(alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.88f))
     val timeFmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
+    val topInset = rememberAdaptiveTopInset()
+    val bottomInset = rememberAdaptiveBottomOrImeInset()
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
-    ) {
-        ConfigureEdgeToEdgeDialogWindow()
-        val topInset = rememberAdaptiveTopInset()
-        val bottomInset = rememberAdaptiveBottomOrImeInset()
-
-        LiquidBackground(modifier = Modifier.fillMaxSize()) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(barBg)
-                        .padding(top = topInset)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp)
-                        .padding(horizontal = 16.dp)
-                ) {
-                    Text(
-                        text = "关闭",
-                        color = ToolBlue,
-                        fontSize = 16.sp,
-                        modifier = Modifier
-                            .align(Alignment.CenterStart)
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable(onClick = onDismiss)
-                            .padding(vertical = 6.dp, horizontal = 2.dp)
-                    )
-                    Text(
-                        text = "本地缓存与诊断中心",
-                        color = colors.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.align(Alignment.Center)
-                    )
-                    Text(
-                        text = "清空",
-                        color = ToolRed,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable {
-                                onClearCaches()
-                                onShowToast("已清空请求日志与错误缓存")
-                            }
-                            .padding(vertical = 6.dp, horizontal = 2.dp)
+    FullScreenSubPageHost(
+        onDismiss = onDismiss,
+        overlayHeader = {
+            LiquidSubPageGlassHeader(
+                title = "本地缓存与诊断中心",
+                backText = "关闭",
+                onBack = onDismiss,
+                modifier = Modifier.align(Alignment.TopCenter),
+                trailingContent = {
+                    LiquidRealGlassBox(
+                        shape = CircleShape,
+                        blurRadius = 18.dp,
+                        tintColor = if (colors.isDark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.56f),
+                        modifier = Modifier.clickable {
+                            onClearCaches()
+                            onShowToast("已清空请求日志与错误缓存")
+                        }
+                    ) {
+                        Text(
+                            text = "清空",
+                            color = ToolRed,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                },
+                bottomExtraContent = {
+                    IosSegmentedControl(
+                        items = listOf(
+                            "流量快照",
+                            "请求日志(${requestLogs.size})",
+                            "错误日志(${errorLogs.size})"
+                        ),
+                        selectedIndex = tabIdx,
+                        onSelect = { tabIdx = it }
                     )
                 }
-                HorizontalDivider(thickness = 0.5.dp, color = colors.dividerColor)
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                IosSegmentedControl(
-                    items = listOf(
-                        "流量快照",
-                        "请求日志(${requestLogs.size})",
-                        "错误日志(${errorLogs.size})"
-                    ),
-                    selectedIndex = tabIdx,
-                    onSelect = { tabIdx = it }
-                )
-            }
-
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomInset + 24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                when (tabIdx) {
+            )
+        }
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = topInset + 106.dp,
+                bottom = bottomInset + 24.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            when (tabIdx) {
                     0 -> {
                         item {
                             IosGroupedSection(
@@ -385,9 +372,7 @@ fun CacheLogViewerSheet(
                         }
                     }
                 }
-                }
             }
-        }
     }
 }
 
@@ -411,130 +396,84 @@ private fun CacheEntryCard(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = entry.carrierName,
+                        color = badgeColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(badgeColor.copy(alpha = 0.14f))
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                    Text(
+                        text = RedactedLogFormatter.redact(entry.accountLabel),
+                        color = colors.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 Text(
-                    text = entry.carrierName,
-                    color = badgeColor,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(badgeColor.copy(alpha = 0.14f))
-                        .padding(horizontal = 8.dp, vertical = 2.dp)
-                )
-                Text(
-                    text = RedactedLogFormatter.redact(entry.accountLabel),
-                    color = colors.textPrimary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    text = timeFmt.format(Date(entry.timestampMillis)),
+                    color = colors.textTertiary,
+                    fontSize = 11.sp
                 )
             }
             Text(
-                text = timeFmt.format(Date(entry.timestampMillis)),
-                color = colors.textTertiary,
-                fontSize = 11.sp
+                text = RedactedLogFormatter.redact(entry.summary),
+                color = if (entry.isError) ToolRed else colors.textPrimary,
+                fontSize = 13.sp,
+                lineHeight = 18.sp
             )
-        }
-        Text(
-            text = RedactedLogFormatter.redact(entry.summary),
-            color = if (entry.isError) ToolRed else colors.textPrimary,
-            fontSize = 13.sp,
-            lineHeight = 18.sp
-        )
-        if (entry.detail.isNotBlank()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(colors.pillTrack)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(8.dp)
-            ) {
-                Text(
-                    text = RedactedLogFormatter.redact(entry.detail),
-                    color = colors.textSecondary,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace
-                )
+            if (entry.detail.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.pillTrack)
+                        .horizontalScroll(rememberScrollState())
+                        .padding(8.dp)
+                ) {
+                    Text(
+                        text = RedactedLogFormatter.redact(entry.detail),
+                        color = colors.textSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
             }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End
-        ) {
             Row(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(ToolBlue.copy(alpha = 0.12f))
-                    .clickable(onClick = onCopy)
-                    .padding(horizontal = 9.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
             ) {
-                Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = ToolBlue, modifier = Modifier.size(12.dp))
-                Text("脱敏复制", color = ToolBlue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(ToolBlue.copy(alpha = 0.12f))
+                        .clickable(onClick = onCopy)
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = ToolBlue, modifier = Modifier.size(12.dp))
+                    Text("脱敏复制", color = ToolBlue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
-        }
         }
     }
 }
-
-private data class BuiltInServiceEntry(
-    val title: String,
-    val subtitle: String,
-    val url: String,
-    val carrier: Carrier?,
-    val isNativeOnlineRecord: Boolean = false
-)
-
-private val UNICOM_SERVICE_LINKS = listOf(
-    BuiltInServiceEntry("联通上网记录 (原生详单)", "查看当日计费 vs 免流域名并生成防漏规则", "*online_records", Carrier.UNICOM, isNativeOnlineRecord = true),
-    BuiltInServiceEntry("隐藏业务 (已订购新)", "查询联通隐藏流量包与产品订购关系", "https://m.client.10010.com/mobileservicequery/operationserviceNew/queryOrderRelationship", Carrier.UNICOM),
-    BuiltInServiceEntry("隐藏业务 (办理记录)", "查看联通隐形办理流水详情", "https://m.client.10010.com/mobileservicequery/query/queryBusinessRecordDetails", Carrier.UNICOM),
-    BuiltInServiceEntry("我已订购", "官方在用套餐与流量包明细", "https://img.client.10010.com/woyidinggou/index.html", Carrier.UNICOM),
-    BuiltInServiceEntry("使用量分析", "手厅近月流量与语音趋势图表", "https://img.client.10010.com/shiyongliangfenxi/index.html", Carrier.UNICOM),
-    BuiltInServiceEntry("历史账单", "查看每月话费消费构成", "https://img.client.10010.com/huafeiyuzhangdan2/index.html", Carrier.UNICOM),
-    BuiltInServiceEntry("详单查询", "官方详单与通话上网明细", "https://img.client.10010.com/xiangdanhebing/index.html#/phone", Carrier.UNICOM),
-    BuiltInServiceEntry("业务办理记录", "最近业务开通与退订记录", "https://img.client.10010.com/yewubanlijilu/index.html#/business", Carrier.UNICOM),
-    BuiltInServiceEntry("交费记录", "话费充值缴费流水记录", "https://m.client.10010.com/mobileService/paymanager/businessTransact/orderForm.htm", Carrier.UNICOM),
-    BuiltInServiceEntry("我的基本信息", "号卡归属地、入网时间与星级", "https://img.client.10010.com/newwodexinxi/index.html", Carrier.UNICOM),
-    BuiltInServiceEntry("联通沃之树", "每日领水滴兑换免费流量日包", "https://img.client.10010.com/mactivity/woTree/index.html?40054&98-0001-0111-0005", Carrier.UNICOM),
-    BuiltInServiceEntry("VoLTE 高清通话", "自助开关 4G/5G 高清通话功能", "https://img.client.10010.com/volteswitch/index.html", Carrier.UNICOM),
-    BuiltInServiceEntry("开/关呼叫转移", "自助设置遇忙/无应答呼转", "https://img.client.10010.com/hujiaozhuanyi/index.html", Carrier.UNICOM),
-    BuiltInServiceEntry("eSIM 专区", "手表/多终端 eSIM 自助开通管理", "https://img.client.10010.com/esimzq/index.html", Carrier.UNICOM),
-    BuiltInServiceEntry("预约销户 / 退费", "线上号码预约销户受理", "https://img.client.10010.com/xiaohutuifei/index.html#/pageNewHome", Carrier.UNICOM),
-    BuiltInServiceEntry("联通在线客服", "接入人工客服处理异常套餐问题", "https://m.client.10010.com/servicebusiness/onlineService/jump?flag=1", Carrier.UNICOM)
-)
-
-private val MOBILE_SERVICE_LINKS = listOf(
-    BuiltInServiceEntry("中国移动微厅余量页", "直接查看微厅 H5 套餐与定向明细", "https://wx.10086.cn/cmcc-service/app-pages/main/marginQuery?customize_path_param=72&channelId=P00000140433&yx=1615445004", Carrier.MOBILE),
-    BuiltInServiceEntry("移动网厅套餐余量", "shop.10086.cn 网页余量详情", "https://shop.10086.cn/i/?f=packremainqry", Carrier.MOBILE),
-    BuiltInServiceEntry("移动已订业务查询", "核对包月增值服务与隐藏包", "https://shop.10086.cn/i/?f=busipackage", Carrier.MOBILE),
-    BuiltInServiceEntry("移动实时话费账单", "查看当前月实时费用及历史账单", "https://shop.10086.cn/i/?f=realfeeqry", Carrier.MOBILE),
-    BuiltInServiceEntry("移动微厅每日签到", "每日签到领流量币与话费券", "https://wx.10086.cn/qwhdhub/leadin/1021122301", Carrier.MOBILE)
-)
-
-private val TELECOM_SERVICE_LINKS = listOf(
-    BuiltInServiceEntry("电信套餐余量详单", "e.189.cn 套内流量与结转余量", "https://e.dlife.cn/wap/mine/showIndex.do", Carrier.TELECOM),
-    BuiltInServiceEntry("电信个人中心", "189.cn 网厅主页与已订业务", "https://www.189.cn/dqmh/my189/initMy189home.do", Carrier.TELECOM),
-    BuiltInServiceEntry("电信签到领金豆", "每日签到赚金豆兑换日包/月包", "https://wapact.189.cn:9001/signIn/index.html", Carrier.TELECOM),
-    BuiltInServiceEntry("天翼云盘定向专区", "天翼云盘定向免流权益查询", "https://m.cloud.189.cn/", Carrier.TELECOM)
-)
-
-private val PUBLIC_SERVICE_LINKS = listOf(
-    BuiltInServiceEntry("工信部一证通查", "查询名下手机卡及互联网账号数量", "https://getsimnum.caict.ac.cn", null)
-)
 
 private data class OpenedWebEntry(
     val title: String,
@@ -549,7 +488,7 @@ fun CarrierServicePortalSheet(
     activeCarrier: Carrier,
     activeAccountId: String? = null,
     onUpdateSettings: ((MonitorSettings) -> MonitorSettings) -> Unit,
-    onOpenUnicomOnlineRecords: () -> Unit,
+    onCredentialsRefreshed: (accountId: String, cookie: String, rotatedToken: String?) -> Unit = { _, _, _ -> },
     onShowToast: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -564,119 +503,122 @@ fun CarrierServicePortalSheet(
     var selectedTab by remember { mutableIntStateOf(initialTab) }
     var activeWebEntry by remember { mutableStateOf<OpenedWebEntry?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
+    var orderedProductsTarget by remember { mutableStateOf<CarrierAccount?>(null) }
 
     val customLinks = remember(settings.customServiceLinksJson) {
         BackupCodec.parseCustomServiceLinks(settings.customServiceLinksJson)
     }
 
-    val barBg = colors.glassSurfaceStrong.copy(alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.88f))
+    fun resolveCarrierAccount(target: Carrier): CarrierAccount? {
+        return accounts.firstOrNull { it.id == activeAccountId && it.carrier == target }
+            ?: accounts.firstOrNull { it.carrier == target && it.cookie.isNotBlank() }
+            ?: accounts.firstOrNull { it.carrier == target }
+    }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
-    ) {
-        ConfigureEdgeToEdgeDialogWindow()
-        val topInset = rememberAdaptiveTopInset()
-        val bottomInset = rememberAdaptiveBottomOrImeInset()
+    val topInset = rememberAdaptiveTopInset()
+    val bottomInset = rememberAdaptiveBottomOrImeInset()
 
-        LiquidBackground(modifier = Modifier.fillMaxSize()) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(barBg)
-                        .padding(top = topInset)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp)
-                        .padding(horizontal = 16.dp)
-                ) {
-                    Text(
-                        text = "关闭",
-                        color = ToolBlue,
-                        fontSize = 16.sp,
-                        modifier = Modifier
-                            .align(Alignment.CenterStart)
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable(onClick = onDismiss)
-                            .padding(vertical = 6.dp, horizontal = 2.dp)
-                    )
-                    Text(
-                        text = "运营商营业厅百宝箱",
-                        color = colors.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.align(Alignment.Center)
-                    )
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .clip(CircleShape)
-                            .background(ToolBlue.copy(alpha = 0.12f))
-                            .clickable { showAddDialog = true }
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+    FullScreenSubPageHost(
+        onDismiss = onDismiss,
+        overlayHeader = {
+            LiquidSubPageGlassHeader(
+                title = "运营商营业厅百宝箱",
+                backText = "关闭",
+                onBack = onDismiss,
+                modifier = Modifier.align(Alignment.TopCenter),
+                trailingContent = {
+                    LiquidRealGlassBox(
+                        shape = CircleShape,
+                        blurRadius = 18.dp,
+                        tintColor = if (colors.isDark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.56f),
+                        modifier = Modifier.clickable { showAddDialog = true }
                     ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, tint = ToolBlue, modifier = Modifier.size(14.dp))
-                        Text("添加", color = ToolBlue, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, tint = ToolBlue, modifier = Modifier.size(14.dp))
+                            Text("添加", color = ToolBlue, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
+                },
+                bottomExtraContent = {
+                    IosSegmentedControl(
+                        items = listOf("联通", "移动", "电信", "通用(${customLinks.size})"),
+                        selectedIndex = selectedTab,
+                        onSelect = { selectedTab = it }
+                    )
                 }
-                HorizontalDivider(thickness = 0.5.dp, color = colors.dividerColor)
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
-            ) {
-                IosSegmentedControl(
-                    items = listOf("联通", "移动", "电信", "通用(${customLinks.size})"),
-                    selectedIndex = selectedTab,
-                    onSelect = { selectedTab = it }
-                )
-            }
-
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomInset + 24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                if (selectedTab < 3) {
+            )
+        }
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = topInset + 106.dp,
+                bottom = bottomInset + 24.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (selectedTab < 3) {
                     val entries = when (selectedTab) {
-                        0 -> UNICOM_SERVICE_LINKS
-                        1 -> MOBILE_SERVICE_LINKS
-                        else -> TELECOM_SERVICE_LINKS
+                        0 -> CarrierServiceCatalog.UNICOM_ENTRIES
+                        1 -> CarrierServiceCatalog.MOBILE_ENTRIES
+                        else -> CarrierServiceCatalog.TELECOM_ENTRIES
                     }
                     item {
                         IosGroupedSection(
                             title = when (selectedTab) {
-                                0 -> "联通隐藏业务与官方入口 (自动带Cookie)"
-                                1 -> "中国移动官方营业厅 (自动带Cookie)"
-                                else -> "中国电信网厅与权益入口 (自动带Cookie)"
+                                0 -> "中国联通原生直查 & 官方网厅 (自动带Cookie)"
+                                1 -> "中国移动官方营业厅 (智能桌面/微厅带态)"
+                                else -> "中国电信网厅与权益中心 (自动带Cookie)"
+                            },
+                            footer = when (selectedTab) {
+                                0 -> "「原生直查」直接调用联通接口，零网页 404；下方官方 H5 / 网厅自动识别 App 登录态或注入 .10010.com Cookie。"
+                                1 -> "包含微厅、免费定向流量包领取与自适应宽屏网上营业厅，彻底清除下线空白页。"
+                                else -> "已移除全部下线旧版端口页面，自适应宽屏加载电信官方网厅与云盘权益中心。"
                             }
                         ) {
                             entries.forEachIndexed { idx, item ->
                                 if (idx > 0) IosRowDivider()
+                                val isNative = item.nativeAction != NativeToolAction.NONE
+                                val iconVec = when (item.nativeAction) {
+                                    NativeToolAction.UNICOM_ORDERED_PRODUCTS -> Icons.Rounded.VerifiedUser
+                                    NativeToolAction.NONE -> Icons.Rounded.Language
+                                }
+                                val iconColor = when (item.nativeAction) {
+                                    NativeToolAction.UNICOM_ORDERED_PRODUCTS -> ToolIndigo
+                                    NativeToolAction.NONE -> ToolBlue
+                                }
+                                val trailingLabel = when {
+                                    isNative -> "原生"
+                                    CarrierServiceCatalog.prefersDesktopModeByDefault(item.url, item.carrier) -> "网厅"
+                                    else -> "H5"
+                                }
                                 IosRow(
-                                    icon = if (item.isNativeOnlineRecord) Icons.Rounded.Speed else Icons.Rounded.Language,
-                                    iconTint = if (item.isNativeOnlineRecord) ToolGreen else ToolBlue,
+                                    icon = iconVec,
+                                    iconTint = iconColor,
                                     title = item.title,
                                     subtitle = item.subtitle,
+                                    trailingText = trailingLabel,
                                     showChevron = true,
                                     onClick = {
-                                        if (item.isNativeOnlineRecord) {
-                                            onDismiss()
-                                            onOpenUnicomOnlineRecords()
-                                        } else {
-                                            activeWebEntry = OpenedWebEntry(item.title, item.url, item.carrier)
+                                        when (item.nativeAction) {
+                                            NativeToolAction.UNICOM_ORDERED_PRODUCTS -> {
+                                                val unicomAcc = resolveCarrierAccount(Carrier.UNICOM)
+                                                if (unicomAcc == null) {
+                                                    onShowToast("请先添加联通账号后再查已订业务与 5G 速率")
+                                                } else {
+                                                    orderedProductsTarget = unicomAcc
+                                                }
+                                            }
+
+                                            NativeToolAction.NONE -> {
+                                                activeWebEntry = OpenedWebEntry(item.title, item.url, item.carrier)
+                                            }
                                         }
                                     }
                                 )
@@ -685,8 +627,8 @@ fun CarrierServicePortalSheet(
                     }
                 } else {
                     item {
-                        IosGroupedSection(title = "公共工具") {
-                            PUBLIC_SERVICE_LINKS.forEachIndexed { idx, item ->
+                        IosGroupedSection(title = "官方公共查询与申诉") {
+                            CarrierServiceCatalog.PUBLIC_ENTRIES.forEachIndexed { idx, item ->
                                 if (idx > 0) IosRowDivider()
                                 IosRow(
                                     icon = Icons.Rounded.Language,
@@ -703,8 +645,8 @@ fun CarrierServicePortalSheet(
                     }
                     item {
                         IosGroupedSection(
-                            title = "我的自定义快捷入口 (复刻 1TS server.json)",
-                            footer = "点击右上角「+ 添加」可放入你自己的任意查询链接，联通/移动/电信域名将自动注入对应账号 Cookie。"
+                            title = "我的自定义快捷入口 (兼容 1TS server.json)",
+                            footer = "点击右上角「+ 添加」可放入任意常用查询链接，联通/移动/电信域名将自动注入对应账号 Cookie。"
                         ) {
                             if (customLinks.isEmpty()) {
                                 Text(
@@ -717,6 +659,7 @@ fun CarrierServicePortalSheet(
                                 customLinks.forEachIndexed { idx, link ->
                                     if (idx > 0) IosRowDivider()
                                     val c = Carrier.entries.firstOrNull { it.name == link.carrierName }
+                                        ?: CarrierServiceCatalog.detectCarrierFromUrl(link.url)
                                     IosRow(
                                         icon = Icons.Rounded.Language,
                                         iconTint = ToolOrange,
@@ -747,25 +690,36 @@ fun CarrierServicePortalSheet(
                         }
                     }
                 }
-                }
             }
-        }
+    }
+
+    orderedProductsTarget?.let { unicomAcc ->
+        UnicomOrderedProductsSheet(
+            account = unicomAcc,
+            onCredentialsRefreshed = { refreshedCookie, refreshedToken ->
+                onCredentialsRefreshed(unicomAcc.id, refreshedCookie, refreshedToken)
+            },
+            onShowToast = onShowToast,
+            onDismiss = { orderedProductsTarget = null }
+        )
     }
 
     val opened = activeWebEntry
     if (opened != null && opened.url.isNotBlank()) {
-        val targetCarrier = opened.carrier
-        val targetAcc = if (targetCarrier == null) {
-            null
-        } else {
-            accounts.firstOrNull { it.id == activeAccountId && it.carrier == targetCarrier && it.cookie.isNotBlank() }
-                ?: accounts.firstOrNull { it.carrier == targetCarrier && it.cookie.isNotBlank() }
+        val targetCarrier = opened.carrier ?: CarrierServiceCatalog.detectCarrierFromUrl(opened.url)
+        val targetAcc = targetCarrier?.let { c ->
+            accounts.firstOrNull { it.id == activeAccountId && it.carrier == c && it.cookie.isNotBlank() }
+                ?: accounts.firstOrNull { it.carrier == c && it.cookie.isNotBlank() }
+        }
+        val effectiveCookie = targetAcc?.cookie.orEmpty()
+        val effectiveUrl = remember(opened.url, targetCarrier, effectiveCookie) {
+            CarrierServiceCatalog.resolveEffectivePortalUrl(opened.url, targetCarrier, effectiveCookie)
         }
         AuthenticatedServiceWebDialog(
             title = opened.title,
-            url = opened.url,
+            url = effectiveUrl,
             carrier = targetCarrier,
-            cookie = targetAcc?.cookie.orEmpty(),
+            cookie = effectiveCookie,
             onDismiss = { activeWebEntry = null }
         )
     }
@@ -776,12 +730,7 @@ fun CarrierServicePortalSheet(
                 val cleanUrl = url.trim().let {
                     if (it.startsWith("http://") || it.startsWith("https://")) it else "https://$it"
                 }
-                val detectedCarrier = when {
-                    cleanUrl.contains("10010.com", ignoreCase = true) -> Carrier.UNICOM.name
-                    cleanUrl.contains("10086.cn", ignoreCase = true) -> Carrier.MOBILE.name
-                    cleanUrl.contains("189.cn", ignoreCase = true) -> Carrier.TELECOM.name
-                    else -> "ALL"
-                }
+                val detectedCarrier = CarrierServiceCatalog.detectCarrierFromUrl(cleanUrl)?.name ?: "ALL"
                 val next = customLinks + CustomServiceLink(
                     id = "c_${System.currentTimeMillis()}",
                     title = title.trim(),
@@ -797,6 +746,330 @@ fun CarrierServicePortalSheet(
             },
             onDismiss = { showAddDialog = false }
         )
+    }
+}
+
+@Composable
+private fun UnicomOrderedProductsSheet(
+    account: CarrierAccount,
+    onCredentialsRefreshed: (cookie: String, rotatedToken: String?) -> Unit,
+    onShowToast: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = LocalLiquidColors.current
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+
+    var isLoading by remember { mutableStateOf(true) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var report by remember { mutableStateOf<UnicomClient.OrderedProductsReport?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
+    var loadJob by remember { mutableStateOf<Job?>(null) }
+
+    fun triggerLoad() {
+        loadJob?.cancel()
+        isLoading = true
+        errorMsg = null
+        loadJob = scope.launch {
+            try {
+                val res = UnicomClient.queryOrderedProducts(account)
+                res.onSuccess { r ->
+                    report = r
+                    errorMsg = null
+                    if (!r.updatedCookie.isNullOrBlank() || !r.updatedToken.isNullOrBlank()) {
+                        onCredentialsRefreshed(r.updatedCookie.orEmpty(), r.updatedToken)
+                    }
+                }.onFailure { err ->
+                    report = null
+                    errorMsg = RedactedLogFormatter.redact(err.message ?: "查询已订业务失败")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                isLoading = false
+            }
+        }
+    }
+
+    LaunchedEffect(account.id) {
+        triggerLoad()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { loadJob?.cancel() }
+    }
+
+    val barBg = colors.glassSurfaceStrong.copy(alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.88f))
+    val topInset = rememberAdaptiveTopInset()
+    val bottomInset = rememberAdaptiveBottomOrImeInset()
+    val safeLabel = remember(account) {
+        RedactedLogFormatter.redact(
+            account.name.ifBlank { FlowCalculator.maskPhoneForDisplay(account.phone) }.ifBlank { "中国联通" }
+        )
+    }
+
+    FullScreenSubPageHost(
+        onDismiss = {
+            loadJob?.cancel()
+            onDismiss()
+        },
+        overlayHeader = {
+            LiquidSubPageGlassHeader(
+                title = "已订业务 & 5G QCI 速率",
+                subtitle = safeLabel,
+                backText = "返回",
+                onBack = {
+                    loadJob?.cancel()
+                    onDismiss()
+                },
+                modifier = Modifier.align(Alignment.TopCenter),
+                trailingContent = {
+                    LiquidRealGlassBox(
+                        shape = CircleShape,
+                        blurRadius = 18.dp,
+                        tintColor = if (colors.isDark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.56f),
+                        modifier = Modifier.clickable(enabled = !isLoading) { triggerLoad() }
+                    ) {
+                        Text(
+                            text = if (isLoading) "加载中" else "刷新",
+                            color = ToolBlue,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            )
+        }
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            val curReport = report
+            if (isLoading && curReport == null) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(
+                            color = ToolBlue,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text("正在直查联通订购关系与 5G 签约速率…", color = colors.textSecondary, fontSize = 13.sp)
+                    }
+                }
+            } else if (!errorMsg.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = errorMsg!!,
+                            color = ToolRed,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text(
+                            text = "重新尝试",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(ToolBlue)
+                                .clickable { triggerLoad() }
+                                .padding(horizontal = 16.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            } else if (curReport != null) {
+                val cleanQuery = searchQuery.trim()
+                val filtered = remember(curReport, cleanQuery) {
+                    if (cleanQuery.isEmpty()) curReport.items
+                    else curReport.items.filter {
+                        it.name.contains(cleanQuery, ignoreCase = true) ||
+                            it.productId.contains(cleanQuery, ignoreCase = true) ||
+                            it.categoryHint.contains(cleanQuery, ignoreCase = true)
+                    }
+                }
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = topInset + 64.dp,
+                        bottom = bottomInset + 24.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    item {
+                        LiquidGlassCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            cornerRadius = 14.dp,
+                            strong = true
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "在用订购产品 (${curReport.items.size} 项)",
+                                        color = colors.textPrimary,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "脱敏复制清单",
+                                        color = ToolBlue,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(ToolBlue.copy(alpha = 0.12f))
+                                            .clickable {
+                                                val text = buildString {
+                                                    appendLine("[$safeLabel] ${curReport.networkSummary}")
+                                                    curReport.items.forEachIndexed { i, p ->
+                                                        val idPart = if (p.productId.isNotBlank()) " (ID:${p.productId})" else ""
+                                                        appendLine("${i + 1}. ${p.name}$idPart [${p.statusText}] ${p.dateHint}".trim())
+                                                    }
+                                                }.trim()
+                                                clipboard.setText(AnnotatedString(text))
+                                                onShowToast("已复制已订业务与 5G QCI 清单")
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                                Text(
+                                    text = curReport.networkSummary,
+                                    color = if (curReport.hasSpeedLimit) ToolRed else ToolGreen,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(colors.pillTrack)
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Search,
+                                        contentDescription = null,
+                                        tint = colors.textTertiary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        if (searchQuery.isEmpty()) {
+                                            Text(
+                                                text = "搜索流量包名称或产品 ID…",
+                                                color = colors.textTertiary,
+                                                fontSize = 12.5.sp
+                                            )
+                                        }
+                                        BasicTextField(
+                                            value = searchQuery,
+                                            onValueChange = { searchQuery = it },
+                                            singleLine = true,
+                                            textStyle = TextStyle(color = colors.textPrimary, fontSize = 12.5.sp),
+                                            cursorBrush = SolidColor(ToolBlue),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (filtered.isEmpty()) {
+                        item {
+                            Text(
+                                text = if (curReport.items.isEmpty()) {
+                                    "已获取 5G 网络参数；当前接口未返回详细产品子项（部分省份网厅 Cookie 仅返回网络速率，可用联通 App 登录态重试）。"
+                                } else {
+                                    "未找到匹配「$cleanQuery」的已订产品"
+                                },
+                                color = colors.textSecondary,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(16.dp)
+                            )
+                        }
+                    } else {
+                        items(filtered, key = { "${it.name}_${it.productId}" }) { prod ->
+                            LiquidGlassCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                cornerRadius = 12.dp,
+                                strong = false
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = prod.name,
+                                            color = colors.textPrimary,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = prod.statusText,
+                                            color = ToolGreen,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(ToolGreen.copy(alpha = 0.14f))
+                                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                    val metaLine = buildList {
+                                        if (prod.productId.isNotBlank()) add("产品ID: ${prod.productId}")
+                                        if (prod.categoryHint.isNotBlank()) add(prod.categoryHint)
+                                        if (prod.dateHint.isNotBlank()) add(prod.dateHint)
+                                    }.joinToString(" · ")
+                                    if (metaLine.isNotBlank()) {
+                                        Text(
+                                            text = metaLine,
+                                            color = colors.textSecondary,
+                                            fontSize = 11.5.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -898,7 +1171,23 @@ internal fun AuthenticatedServiceWebDialog(
     val colors = LocalLiquidColors.current
     val context = LocalContext.current
     var progress by remember { mutableIntStateOf(0) }
+    var currentUrl by remember(url) { mutableStateOf(url) }
+    var canGoBack by remember { mutableStateOf(false) }
+    var forceDesktopOverride by remember(url) { mutableStateOf<Boolean?>(null) }
+    var mainFrameError by remember(url) { mutableStateOf<String?>(null) }
+    var retriedProtocolRecovery by remember(url) { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    val effectiveDesktop = forceDesktopOverride
+        ?: CarrierServiceCatalog.prefersDesktopModeByDefault(currentUrl, carrier)
+
+    fun loadWithSmartUa(targetUrl: String, desktopOverride: Boolean? = forceDesktopOverride) {
+        val wv = webViewRef ?: return
+        mainFrameError = null
+        currentUrl = targetUrl
+        wv.settings.userAgentString = CarrierServiceCatalog.resolveUserAgent(targetUrl, carrier, desktopOverride, cookie)
+        wv.loadUrl(targetUrl)
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -912,14 +1201,10 @@ internal fun AuthenticatedServiceWebDialog(
         }
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
-    ) {
-        ConfigureEdgeToEdgeDialogWindow(allowImeResize = true)
+    FullScreenSubPageHost(onDismiss = onDismiss) {
+        BackHandler(enabled = canGoBack && mainFrameError == null) {
+            webViewRef?.takeIf { it.canGoBack() }?.goBack()
+        }
         val topInset = rememberAdaptiveTopInset()
         val bottomInset = rememberAdaptiveBottomOrImeInset()
         val barBg = if (colors.isDark) Color(0xFF1C1C1E) else Color(0xFFFFFFFF)
@@ -939,20 +1224,40 @@ internal fun AuthenticatedServiceWebDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
-                        .padding(horizontal = 12.dp),
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "关闭",
-                        tint = ToolBlue,
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onDismiss)
-                            .padding(3.dp)
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭",
+                            tint = ToolBlue,
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onDismiss)
+                                .padding(3.dp)
+                        )
+                        if (canGoBack) {
+                            Icon(
+                                imageVector = Icons.Rounded.ChevronLeft,
+                                contentDescription = "返回上一页",
+                                tint = ToolBlue,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        mainFrameError = null
+                                        webViewRef?.takeIf { it.canGoBack() }?.goBack()
+                                    }
+                                    .padding(2.dp)
+                            )
+                        }
+                    }
                     Text(
                         text = title,
                         color = colors.textPrimary,
@@ -962,9 +1267,27 @@ internal fun AuthenticatedServiceWebDialog(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .weight(1f)
-                            .padding(horizontal = 10.dp)
+                            .padding(horizontal = 8.dp)
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (effectiveDesktop) "桌面版" else "触屏版",
+                            color = ToolBlue,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(ToolBlue.copy(alpha = 0.12f))
+                                .clickable {
+                                    val nextDesktop = !effectiveDesktop
+                                    forceDesktopOverride = nextDesktop
+                                    loadWithSmartUa(currentUrl, nextDesktop)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = "刷新",
@@ -972,7 +1295,10 @@ internal fun AuthenticatedServiceWebDialog(
                             modifier = Modifier
                                 .size(26.dp)
                                 .clip(CircleShape)
-                                .clickable { webViewRef?.reload() }
+                                .clickable {
+                                    mainFrameError = null
+                                    webViewRef?.reload()
+                                }
                                 .padding(3.dp)
                         )
                         Icon(
@@ -985,7 +1311,7 @@ internal fun AuthenticatedServiceWebDialog(
                                 .clickable {
                                     runCatching {
                                         context.startActivity(
-                                            Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                            Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl))
                                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                         )
                                     }
@@ -1008,59 +1334,265 @@ internal fun AuthenticatedServiceWebDialog(
                 }
             }
 
-            AndroidView(
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(bottom = bottomInset),
-                factory = { ctx ->
-                    val cm = CookieManager.getInstance()
-                    cm.setAcceptCookie(true)
-                    if (cookie.isNotBlank()) {
-                        val domains = when (carrier) {
-                            Carrier.UNICOM -> listOf(
-                                "https://m.client.10010.com",
-                                "https://img.client.10010.com",
-                                "https://mxx.client.10010.com",
-                                "https://imgxx.client.10010.com",
-                                "https://www.10010.com"
-                            )
-                            Carrier.MOBILE -> listOf(
-                                "https://wx.10086.cn",
-                                "https://shop.10086.cn",
-                                "https://10086.cn"
-                            )
-                            Carrier.TELECOM -> listOf(
-                                "https://e.dlife.cn",
-                                "https://www.189.cn",
-                                "https://e.189.cn"
-                            )
-                            null -> emptyList()
+                    .padding(bottom = bottomInset)
+            ) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        val cm = CookieManager.getInstance()
+                        cm.setAcceptCookie(true)
+                        val purgeCommands = CarrierServiceCatalog.buildStaleCookiePurgeCommands(
+                            existingCookieHeader = cm.getCookie(url),
+                            carrier = carrier,
+                            targetUrl = url,
+                            aggressiveReset = false
+                        )
+                        for ((originUrl, purgeHeader) in purgeCommands) {
+                            cm.setCookie(originUrl, purgeHeader)
                         }
-                        val pairs = cookie.split(';').map { it.trim() }.filter { it.contains('=') }
-                        domains.forEach { d ->
-                            pairs.forEach { kv -> cm.setCookie(d, kv) }
+                        val seedCommands = CarrierServiceCatalog.buildCookieSeedCommands(
+                            rawCookie = cookie,
+                            carrier = carrier,
+                            targetUrl = url
+                        )
+                        if (purgeCommands.isNotEmpty() || seedCommands.isNotEmpty()) {
+                            for ((originUrl, cookieHeader) in seedCommands) {
+                                cm.setCookie(originUrl, cookieHeader)
+                            }
+                            cm.flush()
                         }
-                        cm.flush()
+                        WebView(ctx).apply {
+                            setAcceptThirdPartyCookiesSafe(cm, this)
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                            settings.useWideViewPort = true
+                            settings.loadWithOverviewMode = true
+                            settings.builtInZoomControls = true
+                            settings.displayZoomControls = false
+                            settings.userAgentString = CarrierServiceCatalog.resolveUserAgent(url, carrier, null, cookie)
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                    progress = newProgress
+                                    if (view != null) {
+                                        canGoBack = view.canGoBack()
+                                    }
+                                }
+                            }
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val target = request?.url?.toString().orEmpty()
+                                    if (target.isEmpty() || CarrierServiceCatalog.isHttpOrAboutUrl(target)) {
+                                        if (request?.isForMainFrame == true && target.startsWith("http", ignoreCase = true)) {
+                                            currentUrl = target
+                                            mainFrameError = null
+                                            if (forceDesktopOverride == null) {
+                                                view?.settings?.userAgentString =
+                                                    CarrierServiceCatalog.resolveUserAgent(target, carrier, null, cookie)
+                                            }
+                                        }
+                                        return false
+                                    }
+                                    if (CarrierServiceCatalog.isSafeSystemIntentScheme(target)) {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(Intent.ACTION_VIEW, Uri.parse(target))
+                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
+                                    }
+                                    // Swallow carrier native-app deep-link probes (cmccclient://, sinovatech://, ctclient://)
+                                    // so WebView never navigates to a broken ERR_UNKNOWN_URL_SCHEME page.
+                                    return true
+                                }
+
+                                override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
+                                    super.onPageStarted(view, pageUrl, favicon)
+                                    if (!pageUrl.isNullOrBlank() && pageUrl.startsWith("http", ignoreCase = true)) {
+                                        currentUrl = pageUrl
+                                    }
+                                    canGoBack = view?.canGoBack() == true
+                                }
+
+                                override fun onPageFinished(view: WebView?, pageUrl: String?) {
+                                    super.onPageFinished(view, pageUrl)
+                                    canGoBack = view?.canGoBack() == true
+                                    if (pageUrl?.contains("uac.10010.com", ignoreCase = true) == true) {
+                                        view?.evaluateJavascript(JS_PORTAL_UNICOM_FIT, null)
+                                    } else if (forceDesktopOverride ?: CarrierServiceCatalog.prefersDesktopModeByDefault(pageUrl, carrier)) {
+                                        view?.evaluateJavascript(JS_PORTAL_DESKTOP_FIT, null)
+                                    }
+                                }
+
+                                override fun onReceivedHttpError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    errorResponse: WebResourceResponse?
+                                ) {
+                                    super.onReceivedHttpError(view, request, errorResponse)
+                                    val code = errorResponse?.statusCode ?: return
+                                    if (request?.isForMainFrame == true && code >= 400) {
+                                        mainFrameError = "运营商页面返回 HTTP $code（可能旧版子页已迁移或需要切换桌面/触屏排版）"
+                                    }
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: WebResourceError?
+                                ) {
+                                    super.onReceivedError(view, request, error)
+                                    if (request?.isForMainFrame == true) {
+                                        val desc = error?.description?.toString().orEmpty()
+                                        if (desc.contains("ERR_UNKNOWN_URL_SCHEME", ignoreCase = true)) {
+                                            return
+                                        }
+                                        val failedUrl = request.url?.toString().orEmpty().ifBlank { currentUrl }
+                                        if (!retriedProtocolRecovery &&
+                                            (desc.contains("ERR_HTTP2_PROTOCOL_ERROR", ignoreCase = true) ||
+                                                desc.contains("ERR_SPDY_PROTOCOL_ERROR", ignoreCase = true))
+                                        ) {
+                                            retriedProtocolRecovery = true
+                                            val resetCmds = CarrierServiceCatalog.buildStaleCookiePurgeCommands(
+                                                existingCookieHeader = cm.getCookie(failedUrl),
+                                                carrier = carrier,
+                                                targetUrl = failedUrl,
+                                                aggressiveReset = true
+                                            )
+                                            for ((originUrl, purgeHdr) in resetCmds) {
+                                                cm.setCookie(originUrl, purgeHdr)
+                                            }
+                                            cm.flush()
+                                            view?.post { view.loadUrl(failedUrl) }
+                                            return
+                                        }
+                                        mainFrameError = "页面加载受阻（${desc.ifBlank { "连接超时或域名不可达" }}）"
+                                    }
+                                }
+                            }
+                            webViewRef = this
+                            loadUrl(url)
+                        }
                     }
-                    WebView(ctx).apply {
-                        setAcceptThirdPartyCookiesSafe(cm, this)
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                        settings.useWideViewPort = true
-                        settings.loadWithOverviewMode = true
-                        webChromeClient = object : WebChromeClient() {
-                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                progress = newProgress
+                )
+
+                val errState = mainFrameError
+                if (errState != null) {
+                    val (fallbackLabel, fallbackHomeUrl) = remember(carrier, currentUrl) {
+                        CarrierServiceCatalog.officialFallbackHomeFor(carrier, currentUrl)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(if (colors.isDark) Color(0xF5121214) else Color(0xF7F2F2F7))
+                            .padding(horizontal = 24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        LiquidGlassCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            cornerRadius = 18.dp,
+                            strong = true
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(20.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = ToolOrange,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                                Text(
+                                    text = "该页面暂时无法直接显示",
+                                    color = colors.textPrimary,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = errState,
+                                    color = colors.textSecondary,
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp,
+                                    textAlign = TextAlign.Center
+                                )
+                                Text(
+                                    text = fallbackLabel,
+                                    color = Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(ToolBlue)
+                                        .clickable {
+                                            val preferDesktop = CarrierServiceCatalog.prefersDesktopModeByDefault(
+                                                fallbackHomeUrl,
+                                                carrier
+                                            )
+                                            forceDesktopOverride = preferDesktop
+                                            loadWithSmartUa(fallbackHomeUrl, preferDesktop)
+                                        }
+                                        .padding(vertical = 11.dp)
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = if (effectiveDesktop) "切触屏版重试" else "切桌面版重试",
+                                        color = ToolBlue,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(ToolBlue.copy(alpha = 0.12f))
+                                            .clickable {
+                                                val next = !effectiveDesktop
+                                                forceDesktopOverride = next
+                                                loadWithSmartUa(currentUrl, next)
+                                            }
+                                            .padding(vertical = 10.dp)
+                                    )
+                                    Text(
+                                        text = "系统浏览器打开",
+                                        color = colors.textPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(colors.pillTrack)
+                                            .clickable {
+                                                runCatching {
+                                                    context.startActivity(
+                                                        Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl))
+                                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    )
+                                                }
+                                            }
+                                            .padding(vertical = 10.dp)
+                                    )
+                                }
                             }
                         }
-                        webViewClient = WebViewClient()
-                        loadUrl(url)
-                        webViewRef = this
                     }
                 }
-            )
+            }
         }
     }
 }
@@ -1068,3 +1600,52 @@ internal fun AuthenticatedServiceWebDialog(
 private fun setAcceptThirdPartyCookiesSafe(cm: CookieManager, webView: WebView) {
     runCatching { cm.setAcceptThirdPartyCookies(webView, true) }
 }
+
+private const val JS_PORTAL_UNICOM_FIT = """
+(function() {
+  try {
+    var existing = document.querySelector('meta[name="viewport"]');
+    if (!existing) {
+      var meta = document.createElement('meta');
+      meta.name = 'viewport';
+      meta.content = 'width=380, initial-scale=1.0, user-scalable=yes';
+      document.head.appendChild(meta);
+    }
+    if (!document.getElementById('__iosFlowFitStyle')) {
+      var st = document.createElement('style');
+      st.id = '__iosFlowFitStyle';
+      st.textContent = 'html, body { max-width: 100vw !important; overflow-x: hidden !important; background: #fff !important; } body { margin: 12px auto !important; display: flex !important; justify-content: center !important; }';
+      document.head.appendChild(st);
+    }
+  } catch (e) {}
+})();
+"""
+
+private const val JS_PORTAL_DESKTOP_FIT = """
+(function() {
+  function applyFit() {
+    try {
+      var docW = Math.max(
+        document.documentElement ? document.documentElement.scrollWidth : 0,
+        document.body ? document.body.scrollWidth : 0
+      );
+      if (docW > 520) {
+        var targetW = Math.min(Math.max(docW, 1080), 1360);
+        var sw = Math.min(window.screen.width || 360, window.innerWidth || 360);
+        if (sw < 240 || sw > 600) sw = 380;
+        var scale = Math.max(0.22, Math.min(1.0, sw / targetW)).toFixed(3);
+        var meta = document.querySelector('meta[name="viewport"]');
+        if (!meta) {
+          meta = document.createElement('meta');
+          meta.name = 'viewport';
+          document.head.appendChild(meta);
+        }
+        meta.content = 'width=' + targetW + ', initial-scale=' + scale + ', minimum-scale=0.20, maximum-scale=3.0, user-scalable=yes';
+      }
+    } catch (e) {}
+  }
+  applyFit();
+  setTimeout(applyFit, 350);
+  setTimeout(applyFit, 1100);
+})();
+"""

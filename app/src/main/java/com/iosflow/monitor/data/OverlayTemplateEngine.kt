@@ -108,7 +108,9 @@ object OverlayTemplateEngine {
         VariableChipInfo("[ip]", "出口IP", "111.202.x.x"),
         VariableChipInfo("[ipCity]", "IP归属", "北京 联通"),
         VariableChipInfo("[days]", "账期剩天", "14天"),
-        VariableChipInfo("[daily]", "日均可用", "2.14G")
+        VariableChipInfo("[daily]", "日均可用", "2.14G"),
+        VariableChipInfo("[cellToday]", "本机日蜂窝", "128.4M"),
+        VariableChipInfo("[wifiToday]", "本机日WiFi", "1.42G")
     )
 
     val PRESETS: List<OverlayPreset> = listOf(
@@ -343,6 +345,9 @@ object OverlayTemplateEngine {
         val voiceStr = snap?.voiceText?.takeIf { it.isNotBlank() && it != "-" } ?: "--"
         val ptsStr = snap?.pointsText?.takeIf { it.isNotBlank() && it != "-" } ?: "--"
         val numTotal = (ctx.pollCount + ctx.failCount).coerceAtLeast(ctx.pollCount)
+        val localToday = DeviceTrafficTracker.currentCachedToday()
+        val cellTodayStr = localToday?.let { FlowCalculator.formatCompactMb(it.cellularMb) } ?: "--"
+        val wifiTodayStr = localToday?.let { FlowCalculator.formatCompactMb(it.wifiMb) } ?: "--"
 
         val tokenMap = linkedMapOf(
             "[time]" to timeStr,
@@ -381,6 +386,8 @@ object OverlayTemplateEngine {
             "[ipCity]" to ipCityStr,
             "[days]" to "${daysLeft}天",
             "[daily]" to dailyAllowanceStr,
+            "[cellToday]" to cellTodayStr,
+            "[wifiToday]" to wifiTodayStr,
             // Curly-brace aliases
             "{used}" to domUsedStr,
             "{free}" to freeDeltaStr,
@@ -418,6 +425,8 @@ object OverlayTemplateEngine {
             "[下行]" to downStr,
             "[上行]" to upStr,
             "[网速]" to "↓$downStr ↑$upStr",
+            "[本机蜂窝]" to cellTodayStr,
+            "[本机WiFi]" to wifiTodayStr,
             "[环境]" to ctx.netEnvBadge.ifBlank { "未检测" },
             "[剩天]" to "${daysLeft}天",
             "[日均]" to dailyAllowanceStr

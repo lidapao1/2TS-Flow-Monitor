@@ -4,7 +4,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.nio.charset.Charset
-import java.time.Year
 import java.util.concurrent.TimeUnit
 
 data class ExitIpInfo(
@@ -37,7 +36,6 @@ object ExitIpResolver {
 
     private val IPV4_OR_V6_REGEX = Regex("""(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]{4,})""")
     private val IPIP_CN_REGEX = Regex("""当前\s*IP[：:]\s*([^\s]+).*?来自于[：:]\s*(.+)$""")
-    private val IP138_REGEX = Regex("""您的i?P地址是[：:]\s*\[([^\]]+)\]\s*来自[：:]\s*([^<\r\n]+)""", RegexOption.IGNORE_CASE)
 
     fun currentCached(): ExitIpInfo? = cached?.info
 
@@ -67,21 +65,20 @@ object ExitIpResolver {
         }
         lastAttemptAtMs = now
 
+        // 0=自动, 1=太平洋, 2=B站, 3=IPIP (4=旧版B站兼容)
         val order = when (sourceIndex.coerceIn(0, 4)) {
-            1 -> listOf(1, 2, 4, 3)
-            2 -> listOf(2, 4, 1, 3)
-            3 -> listOf(3, 4, 2, 1)
-            4 -> listOf(4, 2, 1, 3)
-            else -> listOf(4, 2, 1, 3)
+            1 -> listOf(1, 2, 3)
+            2, 4 -> listOf(2, 1, 3)
+            3 -> listOf(3, 1, 2)
+            else -> listOf(1, 2, 3)
         }
 
         for (src in order) {
             val result = runCatching {
                 when (src) {
-                    1 -> queryIp138()
-                    2 -> queryPconline()
+                    1 -> queryPconline()
+                    2 -> queryBilibili()
                     3 -> queryIpip()
-                    4 -> queryBilibili()
                     else -> null
                 }
             }.getOrNull()
@@ -95,32 +92,6 @@ object ExitIpResolver {
             }
         }
         return snap?.info
-    }
-
-    private fun queryIp138(): ExitIpInfo? {
-        val curYear = Year.now().value
-        for (url in listOf("https://${curYear}.ip138.com/", "https://${curYear - 1}.ip138.com/")) {
-            val hit = runCatching {
-                val req = Request.Builder()
-                    .url(url)
-                    .get()
-                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36")
-                    .build()
-                shortClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
-                    val html = resp.body?.string().orEmpty()
-                    val m = IP138_REGEX.find(html)
-                    if (m != null) {
-                        val ip = m.groupValues[1].trim()
-                        val city = m.groupValues[2].trim().ifBlank { "未知" }
-                        if (ip.isNotBlank()) return@use ExitIpInfo(ip = ip, ipCity = city, sourceLabel = "IP138")
-                    }
-                    null
-                }
-            }.getOrNull()
-            if (hit != null) return hit
-        }
-        return null
     }
 
     private fun queryPconline(): ExitIpInfo? {
@@ -148,6 +119,34 @@ object ExitIpResolver {
     }
 
     private fun queryIpip(): ExitIpInfo? {
+        runCatching {
+            val jsonReq = Request.Builder()
+                .url("https://myip.ipip.net/json")
+                .get()
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36")
+                .build()
+            shortClient.newCall(jsonReq).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val obj = JSONObject(resp.body?.string().orEmpty())
+                    if (obj.optString("ret") == "ok") {
+                        val data = obj.optJSONObject("data")
+                        val ip = data?.optString("ip", "")?.trim().orEmpty()
+                        val locArr = data?.optJSONArray("location")
+                        val loc = buildList {
+                            if (locArr != null) {
+                                for (i in 0 until locArr.length()) {
+                                    val part = locArr.optString(i, "").trim()
+                                    if (part.isNotEmpty()) add(part)
+                                }
+                            }
+                        }.distinct().joinToString(" ").ifBlank { "未知" }
+                        if (ip.isNotBlank()) {
+                            return ExitIpInfo(ip = ip, ipCity = loc, sourceLabel = "IPIP")
+                        }
+                    }
+                }
+            }
+        }
         val req = Request.Builder()
             .url("https://myip.ipip.net/")
             .get()

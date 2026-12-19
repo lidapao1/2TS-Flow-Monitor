@@ -26,20 +26,14 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccessAlarm
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BugReport
-import androidx.compose.material.icons.rounded.CardGiftcard
-import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.Timeline
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.HorizontalDivider
@@ -95,20 +89,13 @@ fun SettingsScreen(
     isBatteryOptimizationIgnored: Boolean,
     onUpdateSettings: ((MonitorSettings) -> MonitorSettings) -> Unit,
     onRequestBatteryOptimization: () -> Unit,
-    onOpenSpeedTest: () -> Unit,
-    onOpenHostProbe: () -> Unit = {},
-    onOpenFlowHistory: () -> Unit = {},
-    onOpenFreeFlowClaim: () -> Unit = {},
     onCopyKeepAliveReport: () -> String = { "" },
     onTestWebhook: (String) -> Unit = {},
     onShowToast: (String) -> Unit = {},
     onOpenAppearanceSettings: () -> Unit = {},
-    onOpenOverlayStudio: () -> Unit = {},
-    onOpenAlertSettings: () -> Unit = {},
     onOpenAdvancedSettings: () -> Unit = {},
     onOpenCacheViewer: () -> Unit = {},
     onOpenBackupSheet: () -> Unit = {},
-    onOpenServicePortal: () -> Unit = {},
     onExitUiOnly: () -> Unit = {},
     onExitAppCompletely: () -> Unit = {},
     onShowDisclaimer: () -> Unit
@@ -148,10 +135,13 @@ fun SettingsScreen(
     }
 
     LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(top = topInset),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottom + 118.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = topInset + 14.dp,
+            bottom = navBottom + 96.dp
+        ),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
@@ -165,104 +155,30 @@ fun SettingsScreen(
             )
         }
 
-        // Card 1: 主题皮肤与高度自定义
+        // Card 1: 外观与流量规则（消除与概览/监控页的重复入口）
         item {
             IosGroupedSection(
-                title = "主题皮肤与高度自定义",
-                footer = "主题壁纸、悬浮窗 DSL 模板、跳点弹窗与 1TS 高级参数均已整理为独立分页。"
+                title = "外观与流量规则",
+                footer = "悬浮窗、状态栏通知与跳点告警已归入底部「监控」页；测速/百宝箱等快捷工具直接在「概览」页一键打开。"
             ) {
                 IosRow(
                     icon = Icons.Rounded.Palette,
                     iconTint = activePack.accentColor,
                     title = "主题皮肤与图库",
-                    subtitle = "奶龙 / 奶娃 / 二次元主题 · 自己放图片进背景与悬浮窗",
+                    subtitle = "奶龙 / 奶娃 / 二次元主题 · 自定义壁纸与毛玻璃通透度",
                     trailingText = "${activePack.emoji} ${activePack.name}",
                     showChevron = true,
                     onClick = onOpenAppearanceSettings
                 )
                 IosRowDivider()
                 IosRow(
-                    icon = Icons.Rounded.AutoAwesome,
-                    iconTint = SettingsAppleIndigo,
-                    title = "悬浮窗文案与样式工坊",
-                    subtitle = "1TS/1TS+ 全量变量模板、配色字号圆角与透明无底",
-                    trailingText = if (settings.customOverlayTextEnabled) "已启用" else "去定制",
-                    showChevron = true,
-                    onClick = onOpenOverlayStudio
-                )
-                IosRowDivider()
-                IosRow(
-                    icon = Icons.Rounded.NotificationsActive,
-                    iconTint = SettingsAppleOrange,
-                    title = "弹窗告警与常驻通知栏",
-                    subtitle = "跳点阈值与自动递增、弹窗提示文案、通知按钮与 Root 断网",
-                    trailingText = if (settings.alertThresholdMb > 0.0) {
-                        "${formatMonitorDecimalSetting(settings.alertThresholdMb)}M"
-                    } else {
-                        "未设"
-                    },
-                    showChevron = true,
-                    onClick = onOpenAlertSettings
-                )
-                IosRowDivider()
-                IosRow(
                     icon = Icons.Rounded.Tune,
                     iconTint = SettingsAppleBlue,
-                    title = "1TS 高级设置",
-                    subtitle = "不限量计免、IP138 多源查询、余额积分限频、每日签到与 TLS 兼容",
-                    trailingText = "3项分页",
+                    title = "流量计跳与高级参数",
+                    subtitle = "不限量/省内计免、IP多源查询、余额积分限频与抓包缓存",
+                    trailingText = "高级",
                     showChevron = true,
                     onClick = onOpenAdvancedSettings
-                )
-            }
-        }
-
-        // Card 2: 免流与诊断工具
-        item {
-            IosGroupedSection(title = "免流与诊断工具") {
-                IosRow(
-                    icon = Icons.Rounded.Language,
-                    iconTint = SettingsAppleBlue,
-                    title = "运营商营业厅百宝箱 (免重登)",
-                    subtitle = "内置联通隐藏业务 / 上网记录 / 话费账单与自定义快捷网址",
-                    showChevron = true,
-                    onClick = onOpenServicePortal
-                )
-                IosRowDivider()
-                IosRow(
-                    icon = Icons.Rounded.Speed,
-                    iconTint = SettingsAppleIndigo,
-                    title = "内置测速工具",
-                    subtitle = "多线程直连测速，实时检测下行 / 上行 / 延迟与免流环境",
-                    showChevron = true,
-                    onClick = onOpenSpeedTest
-                )
-                IosRowDivider()
-                IosRow(
-                    icon = Icons.Rounded.Dns,
-                    iconTint = SettingsAppleGreen,
-                    title = "免流 Host 探测",
-                    subtitle = "批量探测三网免流域名 DNS、TLS 预热延迟与响应头",
-                    showChevron = true,
-                    onClick = onOpenHostProbe
-                )
-                IosRowDivider()
-                IosRow(
-                    icon = Icons.Rounded.CardGiftcard,
-                    iconTint = SettingsAppleOrange,
-                    title = "免流福利领取中心",
-                    subtitle = "聚合移动咪咕 / 云盘最高 220G 定向包及三网签到入口",
-                    showChevron = true,
-                    onClick = onOpenFreeFlowClaim
-                )
-                IosRowDivider()
-                IosRow(
-                    icon = Icons.Rounded.Timeline,
-                    iconTint = SettingsAppleIndigo,
-                    title = "跳点历史记录",
-                    subtitle = "查看每次查询的跳点 / 免流增量时间轴与累计统计",
-                    showChevron = true,
-                    onClick = onOpenFlowHistory
                 )
             }
         }
@@ -292,7 +208,7 @@ fun SettingsScreen(
                     iconTint = if (isExactAlarmAllowed) SettingsAppleGreen else SettingsAppleOrange,
                     title = "Doze 精准定时保活",
                     subtitle = if (isExactAlarmAllowed) {
-                        "已授权 4 分钟 Doze 精准唤醒，防 30 分钟断线"
+                        "已授权自适应 Doze 唤醒（App长效12分 / 微厅4分），省电防断线"
                     } else {
                         "建议开启闹钟与提醒权限，防止息屏省电延迟超 30 分钟断线"
                     },

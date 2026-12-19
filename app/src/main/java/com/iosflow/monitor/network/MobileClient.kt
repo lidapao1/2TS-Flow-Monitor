@@ -1,4 +1,4 @@
-﻿package com.iosflow.monitor.network
+package com.iosflow.monitor.network
 
 import com.iosflow.monitor.data.FlowCalculator
 import com.iosflow.monitor.model.AuthMode

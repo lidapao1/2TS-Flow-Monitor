@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -50,8 +51,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.iosflow.monitor.model.Carrier
 import com.iosflow.monitor.network.HostBatchParser
 import com.iosflow.monitor.network.HostProbeEngine
@@ -61,8 +60,9 @@ import com.iosflow.monitor.ui.components.IosGroupedSection
 import com.iosflow.monitor.ui.components.IosSegmentedControl
 import com.iosflow.monitor.ui.components.IosTextFieldRow
 import com.iosflow.monitor.ui.components.LiquidGlassCard
-import com.iosflow.monitor.ui.theme.ConfigureEdgeToEdgeDialogWindow
-import com.iosflow.monitor.ui.theme.LiquidBackground
+import com.iosflow.monitor.ui.components.LiquidRealGlassBox
+import com.iosflow.monitor.ui.components.LiquidSubPageGlassHeader
+import com.iosflow.monitor.ui.theme.FullScreenSubPageHost
 import com.iosflow.monitor.ui.theme.LocalLiquidColors
 import com.iosflow.monitor.ui.theme.rememberAdaptiveBottomOrImeInset
 import com.iosflow.monitor.ui.theme.rememberAdaptiveTopInset
@@ -219,76 +219,41 @@ fun HostProbeSheet(
         onDispose { cancelProbe() }
     }
 
-    val barBg = colors.glassSurfaceStrong.copy(alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.88f))
+    val topInset = rememberAdaptiveTopInset()
+    val bottomInset = rememberAdaptiveBottomOrImeInset()
+    val anyProbed = results.any { it.hasProbed }
 
-    Dialog(
-        onDismissRequest = {
+    FullScreenSubPageHost(
+        onDismiss = {
             cancelProbe()
             onDismiss()
         },
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
-    ) {
-        ConfigureEdgeToEdgeDialogWindow(allowImeResize = true)
-        val topInset = rememberAdaptiveTopInset()
-        val bottomInset = rememberAdaptiveBottomOrImeInset()
-
-        LiquidBackground(modifier = Modifier.fillMaxSize()) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(barBg)
-                        .padding(top = topInset)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(52.dp)
-                            .padding(horizontal = 16.dp)
-                    ) {
-                        Text(
-                            text = "关闭",
-                            color = colors.accentBlue,
-                            fontSize = 16.sp,
-                            modifier = Modifier
-                                .align(Alignment.CenterStart)
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable {
-                                    cancelProbe()
-                                    onDismiss()
-                                }
-                                .padding(vertical = 6.dp, horizontal = 2.dp)
-                        )
-                        val anyProbed = results.any { it.hasProbed }
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .padding(horizontal = 64.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(
-                                text = "免流 Host 探测",
-                                color = colors.textPrimary,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = copiedTip ?: if (isDirectCellular && !anyProbed && !isBatchRunning) {
-                                    "蜂窝防跳保护 · 点右侧开始探测"
-                                } else {
-                                    "DNS 解析 · TLS 预热 · 响应头"
-                                },
-                                color = if (copiedTip != null) colors.accentGreen else colors.textSecondary,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+        overlayHeader = {
+            LiquidSubPageGlassHeader(
+                title = "免流 Host 探测",
+                subtitle = copiedTip ?: if (isDirectCellular && !anyProbed && !isBatchRunning) {
+                    "蜂窝防跳保护 · 点右侧开始探测"
+                } else {
+                    "DNS 解析 · TLS 预热 · 响应头"
+                },
+                subtitleColor = if (copiedTip != null) colors.accentGreen else colors.textSecondary,
+                backText = "关闭",
+                onBack = {
+                    cancelProbe()
+                    onDismiss()
+                },
+                modifier = Modifier.align(Alignment.TopCenter),
+                trailingContent = {
+                    LiquidRealGlassBox(
+                        shape = CircleShape,
+                        blurRadius = 18.dp,
+                        tintColor = if (colors.isDark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.56f),
+                        modifier = Modifier.clickable(enabled = !isBatchRunning) {
+                            val list = (HostBatchParser.parseHosts(customHost) +
+                                HostProbeEngine.PRESET_GROUPS[selectedGroupIdx].hosts).distinct()
+                            runBatchProbe(list)
                         }
+                    ) {
                         Text(
                             text = when {
                                 isBatchRunning -> "探测中"
@@ -296,37 +261,32 @@ fun HostProbeSheet(
                                 else -> "开始探测"
                             },
                             color = colors.accentBlue.copy(alpha = if (isBatchRunning) 0.45f else 1f),
-                            fontSize = 15.sp,
+                            fontSize = 13.5.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier
-                                .align(Alignment.CenterEnd)
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable(enabled = !isBatchRunning) {
-                                    val list = (HostBatchParser.parseHosts(customHost) +
-                                        HostProbeEngine.PRESET_GROUPS[selectedGroupIdx].hosts).distinct()
-                                    runBatchProbe(list)
-                                }
-                                .padding(vertical = 6.dp, horizontal = 2.dp)
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
                     }
-                    HorizontalDivider(thickness = 0.5.dp, color = colors.dividerColor)
                 }
-
-                LazyColumn(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    item {
-                        Spacer(Modifier.height(4.dp))
-                        IosSegmentedControl(
-                            items = HostProbeEngine.PRESET_GROUPS.map { it.label },
-                            selectedIndex = selectedGroupIdx,
-                            onSelect = { selectedGroupIdx = it }
-                        )
-                    }
+            )
+        }
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = topInset + 64.dp,
+                bottom = bottomInset + 20.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                IosSegmentedControl(
+                    items = HostProbeEngine.PRESET_GROUPS.map { it.label },
+                    selectedIndex = selectedGroupIdx,
+                    onSelect = { selectedGroupIdx = it }
+                )
+            }
 
                     item {
                         IosGroupedSection(title = "自定义 Host 探测") {
@@ -583,11 +543,6 @@ fun HostProbeSheet(
                         )
                     }
 
-                    item {
-                        Spacer(Modifier.height(bottomInset + 20.dp))
-                    }
-                }
-            }
         }
     }
 }

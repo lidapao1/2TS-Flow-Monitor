@@ -1,4 +1,4 @@
-﻿package com.iosflow.monitor.ui.screens
+package com.iosflow.monitor.ui.screens
 
 import android.net.ConnectivityManager
 import android.net.Network
@@ -46,6 +46,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -80,6 +82,8 @@ import com.iosflow.monitor.network.NetworkEnvInspector
 import com.iosflow.monitor.network.NetworkEnvSnapshot
 import com.iosflow.monitor.ui.components.IosAlertDialog
 import com.iosflow.monitor.ui.components.LiquidPillButton
+import com.iosflow.monitor.ui.components.LiquidProgressiveTopBar
+import com.iosflow.monitor.ui.components.LiquidRealGlassBox
 import com.iosflow.monitor.ui.components.formatTimeClock
 import com.iosflow.monitor.ui.theme.LocalLiquidColors
 import com.iosflow.monitor.ui.theme.ThemePackCatalog
@@ -158,27 +162,22 @@ fun OverviewScreen(
     onResetBaseline: () -> Unit,
     onNavigateToAccounts: () -> Unit,
     onQuickRelogin: (() -> Unit)? = null,
-    onToggleTheme: (() -> Unit)? = null,
     themePackId: String = "classic",
     accentPreset: Int = 0,
-    mascotStickerBitmap: ImageBitmap? = null,
-    onOpenThemeGallery: (() -> Unit)? = null,
     onOpenSpeedTest: (() -> Unit)? = null,
-    onOpenOnlineRecords: (() -> Unit)? = null,
     onOpenHostProbe: (() -> Unit)? = null,
     onOpenFlowHistory: (() -> Unit)? = null,
-    onOpenFreeFlowClaim: (() -> Unit)? = null,
     onOpenServicePortal: (() -> Unit)? = null,
     categoryOverrides: Map<String, BucketCategory> = emptyMap(),
     onSetPackageCategoryOverride: ((String, BucketCategory?) -> Unit)? = null,
     onShowMessage: ((String) -> Unit)? = null
 ) {
     val colors = LocalLiquidColors.current
+    val topInset = rememberAdaptiveTopInset()
     val navBottom = rememberAdaptiveNavInset()
     val accentColor = remember(themePackId, accentPreset, colors.isDark) {
         ThemePackCatalog.resolveOverviewAccent(themePackId, accentPreset, colors.isDark)
     }
-    var accountMenuExpanded by remember { mutableStateOf(false) }
     var pkgFilterTab by rememberSaveable(activeAccount?.id) { mutableStateOf(PkgFilterTab.ALL) }
     var pkgSortMode by rememberSaveable(activeAccount?.id) {
         mutableStateOf(com.iosflow.monitor.data.FlowCalculator.SubPackageSortMode.DEFAULT)
@@ -295,38 +294,33 @@ fun OverviewScreen(
         Triple(daily, outPlan, pubFree)
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        // Full-Width 1TS Top Colored Header Bar (edge-to-edge under status bar)
-        OneTsTopHeaderBar(
-            accentColor = accentColor,
-            activeAccount = activeAccount,
-            allAccounts = allAccounts,
-            latestByAccount = latestByAccount,
-            isRefreshing = isRefreshing,
-            isOverlayRunning = isOverlayRunning,
-            lastError = lastError,
-            isDark = colors.isDark,
-            accountMenuExpanded = accountMenuExpanded,
-            onAccountMenuExpandedChange = { accountMenuExpanded = it },
-            onSelectAccount = onSelectAccount,
-            onNavigateToAccounts = onNavigateToAccounts,
-            mascotStickerBitmap = mascotStickerBitmap,
-            onOpenThemeGallery = onOpenThemeGallery,
-            onToggleTheme = onToggleTheme
-        )
+    val pullRefreshState = rememberPullToRefreshState()
 
-        PullToRefreshBox(
-            isRefreshing = isRefreshing,
-            onRefresh = onRefresh,
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
+    PullToRefreshBox(
+        state = pullRefreshState,
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        indicator = {
+            PullToRefreshDefaults.Indicator(
+                state = pullRefreshState,
+                isRefreshing = isRefreshing,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = topInset + 58.dp)
+            )
+        },
+        modifier = Modifier.fillMaxSize()
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 14.dp,
+                end = 14.dp,
+                top = topInset + 66.dp,
+                bottom = navBottom + 96.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = navBottom + 118.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
             // Error Banner
             if (!lastError.isNullOrBlank()) {
                 item {
@@ -474,10 +468,8 @@ fun OverviewScreen(
                     accentColor = accentColor,
                     onResetBaseline = { showResetBaselineConfirm = true },
                     onOpenSpeedTest = onOpenSpeedTest,
-                    onOpenOnlineRecords = onOpenOnlineRecords,
                     onOpenHostProbe = onOpenHostProbe,
                     onOpenFlowHistory = onOpenFlowHistory,
-                    onOpenFreeFlowClaim = onOpenFreeFlowClaim,
                     onOpenServicePortal = onOpenServicePortal,
                     onCopySummary = {
                         val snap = latestSnapshot
@@ -752,7 +744,6 @@ fun OverviewScreen(
                 )
             }
         }
-        }
     }
 
     val targetPkg = overridingPkgItem
@@ -797,7 +788,7 @@ fun OverviewScreen(
 }
 
 @Composable
-private fun OneTsTopHeaderBar(
+fun OverviewLiquidGlassTopBar(
     accentColor: Color,
     activeAccount: CarrierAccount?,
     allAccounts: List<CarrierAccount>,
@@ -806,14 +797,15 @@ private fun OneTsTopHeaderBar(
     isOverlayRunning: Boolean,
     lastError: String?,
     isDark: Boolean,
-    accountMenuExpanded: Boolean,
-    onAccountMenuExpandedChange: (Boolean) -> Unit,
     onSelectAccount: (String) -> Unit,
     onNavigateToAccounts: () -> Unit,
     mascotStickerBitmap: ImageBitmap? = null,
     onOpenThemeGallery: (() -> Unit)? = null,
-    onToggleTheme: (() -> Unit)?
+    onToggleTheme: (() -> Unit)?,
+    modifier: Modifier = Modifier
 ) {
+    val colors = LocalLiquidColors.current
+    var accountMenuExpanded by remember { mutableStateOf(false) }
     val accountTitle = activeAccount?.let {
         com.iosflow.monitor.network.RedactedLogFormatter.redact(
             it.name.ifBlank { it.carrier.displayName }
@@ -821,187 +813,223 @@ private fun OneTsTopHeaderBar(
     } ?: "2TS"
     val subtitle = maskPhone(activeAccount?.phone)
         ?: activeAccount?.carrier?.displayName
-        ?: "未添加账号"
+        ?: "点此添加账号"
 
     val hasError = !lastError.isNullOrBlank()
     val statusText = when {
-        isRefreshing -> "刷新中..."
-        hasError -> if (com.iosflow.monitor.data.FlowCalculator.isAuthExpiredErrorMessage(lastError)) "会话待重登" else "查询异常"
-        isOverlayRunning -> "悬浮窗运行中"
-        else -> "已连接"
+        isRefreshing -> "刷新中"
+        hasError -> if (com.iosflow.monitor.data.FlowCalculator.isAuthExpiredErrorMessage(lastError)) "待重登" else "异常"
+        isOverlayRunning -> "监控中"
+        else -> "在线"
     }
-    val statusColor = if (hasError) Color(0xFFFDE68A) else Color(0xFFA7F3D0)
+    val statusDotColor = when {
+        hasError -> OVERVIEW_AMBER_USED_COLOR
+        isOverlayRunning -> OVERVIEW_HEALTHY_GREEN_COLOR
+        else -> accentColor
+    }
 
     val topInset = rememberAdaptiveTopInset()
-    val headerAlpha = (0.68f + 0.32f * LocalLiquidColors.current.glassSurface.alpha).coerceIn(0.72f, 1f)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(accentColor.copy(alpha = headerAlpha))
-            .padding(top = topInset)
-            .padding(horizontal = 14.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+    val pillTint = if (isDark) Color(0xFF1A1A20).copy(alpha = 0.42f) else Color.White.copy(alpha = 0.56f)
+
+    LiquidProgressiveTopBar(
+        modifier = modifier,
+        blurRadius = 26.dp,
+        featherBottomDp = 16.dp,
+        accentGlow = accentColor
     ) {
-        // Left: White circular water-drop badge + Account switcher + Masked phone/carrier
-        Box(modifier = Modifier.weight(1f)) {
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable {
+        Spacer(modifier = Modifier.height(topInset + 4.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            // Left: Floating Liquid Glass Account Switcher Capsule
+            Box(modifier = Modifier.weight(1f, fill = false)) {
+                LiquidRealGlassBox(
+                    shape = CircleShape,
+                    blurRadius = 22.dp,
+                    tintColor = pillTint,
+                    modifier = Modifier.clickable {
                         if (allAccounts.isNotEmpty()) {
-                            onAccountMenuExpandedChange(true)
+                            accountMenuExpanded = true
                         } else {
                             onNavigateToAccounts()
                         }
                     }
-                    .padding(end = 6.dp, top = 2.dp, bottom = 2.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .border(1.5.dp, Color.White, CircleShape),
-                    contentAlignment = Alignment.Center
                 ) {
-                    if (mascotStickerBitmap != null) {
-                        Image(
-                            bitmap = mascotStickerBitmap,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.WaterDrop,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
+                    Row(
+                        modifier = Modifier.padding(start = 6.dp, end = 10.dp, top = 5.dp, bottom = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(accentColor.copy(alpha = if (isDark) 0.24f else 0.16f))
+                                .border(1.2.dp, accentColor.copy(alpha = 0.65f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (mascotStickerBitmap != null) {
+                                Image(
+                                    bitmap = mascotStickerBitmap,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.WaterDrop,
+                                    contentDescription = null,
+                                    tint = accentColor,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
 
-                Spacer(modifier = Modifier.width(10.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
 
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = accountTitle,
-                            color = Color.White,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        Spacer(modifier = Modifier.width(2.dp))
-                        Icon(
-                            imageVector = Icons.Rounded.ArrowDropDown,
-                            contentDescription = "切换账号",
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    Text(
-                        text = subtitle,
-                        color = Color.White.copy(alpha = 0.9f),
-                        fontSize = 12.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            val menuBg = LocalLiquidColors.current.glassSurfaceStrong.let {
-                it.copy(alpha = it.alpha.coerceAtLeast(0.94f))
-            }
-            DropdownMenu(
-                expanded = accountMenuExpanded,
-                onDismissRequest = { onAccountMenuExpandedChange(false) },
-                modifier = Modifier.background(menuBg)
-            ) {
-                allAccounts.forEach { account ->
-                    val isSelected = account.id == activeAccount?.id
-                    val snap = latestByAccount[account.id]
-                    val remainHint = if (snap != null) {
-                        com.iosflow.monitor.data.FlowCalculator.resolvePrimaryQuotaDisplay(snap)
-                            .let { " · ${it.label} ${it.valueText}" }
-                    } else ""
-                    DropdownMenuItem(
-                        text = {
+                        Column {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(carrierColor(account.carrier))
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                val safeAccName = com.iosflow.monitor.network.RedactedLogFormatter.redact(
-                                    account.name.ifBlank { account.carrier.displayName }
-                                )
                                 Text(
-                                    text = "${account.carrier.shortName} · $safeAccName$remainHint",
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                    text = accountTitle,
+                                    color = colors.textPrimary,
+                                    fontSize = 14.5.sp,
+                                    fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowDropDown,
+                                    contentDescription = "切换账号",
+                                    tint = colors.textSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
-                        },
-                        onClick = {
-                            onAccountMenuExpandedChange(false)
-                            onSelectAccount(account.id)
+                            Text(
+                                text = subtitle,
+                                color = colors.textSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                    )
+                    }
+                }
+
+                val menuBg = colors.glassSurfaceStrong.let {
+                    it.copy(alpha = it.alpha.coerceAtLeast(0.94f))
+                }
+                DropdownMenu(
+                    expanded = accountMenuExpanded,
+                    onDismissRequest = { accountMenuExpanded = false },
+                    modifier = Modifier.background(menuBg)
+                ) {
+                    allAccounts.forEach { account ->
+                        val isSelected = account.id == activeAccount?.id
+                        val snap = latestByAccount[account.id]
+                        val remainHint = if (snap != null) {
+                            com.iosflow.monitor.data.FlowCalculator.resolvePrimaryQuotaDisplay(snap)
+                                .let { " · ${it.label} ${it.valueText}" }
+                        } else ""
+                        DropdownMenuItem(
+                            text = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(carrierColor(account.carrier))
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    val safeAccName = com.iosflow.monitor.network.RedactedLogFormatter.redact(
+                                        account.name.ifBlank { account.carrier.displayName }
+                                    )
+                                    Text(
+                                        text = "${account.carrier.shortName} · $safeAccName$remainHint",
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            },
+                            onClick = {
+                                accountMenuExpanded = false
+                                onSelectAccount(account.id)
+                            }
+                        )
+                    }
                 }
             }
-        }
 
-        // Right: Status indicator + compact theme/accent icon buttons
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Text(
-                text = statusText,
-                color = statusColor,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1
-            )
+            Spacer(modifier = Modifier.width(8.dp))
 
-            if (onOpenThemeGallery != null) {
-                Box(
-                    modifier = Modifier
-                        .size(30.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onOpenThemeGallery),
-                    contentAlignment = Alignment.Center
+            // Right: Floating Liquid Glass Status Pill + Theme Actions
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                LiquidRealGlassBox(
+                    shape = CircleShape,
+                    blurRadius = 20.dp,
+                    tintColor = pillTint
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Palette,
-                        contentDescription = "主题皮肤与图库",
-                        tint = Color.White,
-                        modifier = Modifier.size(18.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.5.dp)
+                                .clip(CircleShape)
+                                .background(statusDotColor)
+                        )
+                        Text(
+                            text = statusText,
+                            color = colors.textPrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
                 }
-            }
 
-            if (onToggleTheme != null) {
-                Box(
-                    modifier = Modifier
-                        .size(30.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onToggleTheme),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = if (isDark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                        contentDescription = "切换深浅模式",
-                        tint = Color.White,
-                        modifier = Modifier.size(18.dp)
-                    )
+                if (onOpenThemeGallery != null) {
+                    LiquidRealGlassBox(
+                        shape = CircleShape,
+                        blurRadius = 20.dp,
+                        tintColor = pillTint,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clickable(onClick = onOpenThemeGallery)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Palette,
+                            contentDescription = "主题皮肤与图库",
+                            tint = accentColor,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
+
+                if (onToggleTheme != null) {
+                    LiquidRealGlassBox(
+                        shape = CircleShape,
+                        blurRadius = 20.dp,
+                        tintColor = pillTint,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clickable(onClick = onToggleTheme)
+                    ) {
+                        Icon(
+                            imageVector = if (isDark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                            contentDescription = "切换深浅模式",
+                            tint = colors.textPrimary,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1195,7 +1223,7 @@ private fun PackageSummaryCard(
                         onClick = onRefresh
                     )
                     OneTsMiniActionButton(
-                        text = if (isOverlayRunning) "关悬浮" else "悬浮窗",
+                        text = if (isOverlayRunning) "关监控" else "开监控",
                         accentColor = if (isOverlayRunning) HEALTHY_GREEN_COLOR else accentColor,
                         onClick = onToggleOverlay
                     )
@@ -1317,10 +1345,8 @@ private fun JumpAndFreeFlowStripCard(
     accentColor: Color,
     onResetBaseline: () -> Unit,
     onOpenSpeedTest: (() -> Unit)? = null,
-    onOpenOnlineRecords: (() -> Unit)? = null,
     onOpenHostProbe: (() -> Unit)? = null,
     onOpenFlowHistory: (() -> Unit)? = null,
-    onOpenFreeFlowClaim: (() -> Unit)? = null,
     onOpenServicePortal: (() -> Unit)? = null,
     onCopySummary: (() -> Unit)? = null
 ) {
@@ -1451,14 +1477,8 @@ private fun JumpAndFreeFlowStripCard(
                     if (onOpenSpeedTest != null) {
                         StripToolPill(text = "测速", color = accentColor, onClick = onOpenSpeedTest)
                     }
-                    if (onOpenFreeFlowClaim != null) {
-                        StripToolPill(text = "福利领包", color = accentColor, onClick = onOpenFreeFlowClaim)
-                    }
                     if (onOpenServicePortal != null) {
-                        StripToolPill(text = "营业厅", color = accentColor, onClick = onOpenServicePortal)
-                    }
-                    if (activeAccount.carrier == Carrier.UNICOM && onOpenOnlineRecords != null) {
-                        StripToolPill(text = "上网记录", color = accentColor, onClick = onOpenOnlineRecords)
+                        StripToolPill(text = "营业厅&福利", color = accentColor, onClick = onOpenServicePortal)
                     }
                 }
             }

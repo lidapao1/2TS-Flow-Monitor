@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import com.iosflow.monitor.data.FlowStorage
 import com.iosflow.monitor.model.MonitorSettings
 import java.io.File
@@ -179,12 +181,117 @@ object ThemePackCatalog {
 }
 
 object ThemeBitmapLoader {
-    private val stickerCache = object : LruCache<String, Bitmap>(6) {}
+    private val stickerCache = object : LruCache<String, Bitmap>(8) {}
+    private val stickerImageCache = object : LruCache<String, ImageBitmap>(8) {}
+    private val backgroundImageCache = object : LruCache<String, ImageBitmap>(6) {}
+    private val thumbImageCache = object : LruCache<String, ImageBitmap>(20) {}
+    @Volatile
+    private var cachedGallerySnapshot: Triple<Int, List<File>, Boolean>? = null
+
+    fun hasActiveMascotSlot(settings: MonitorSettings): Boolean =
+        settings.mascotStickerEnabled &&
+            (settings.customStickerUsed || ThemePackCatalog.findById(settings.themePackId).assetPath != null || settings.customAppBgEnabled)
 
     fun getCachedStickerBitmap(settings: MonitorSettings, bgRevision: Int, maxDimPx: Int = 192): Bitmap? {
         if (!settings.mascotStickerEnabled) return null
         val key = stickerCacheKey(settings, bgRevision, maxDimPx)
         return stickerCache.get(key)?.takeIf { !it.isRecycled }
+    }
+
+    fun getCachedStickerImageBitmap(
+        settings: MonitorSettings,
+        bgRevision: Int,
+        maxDimPx: Int = 192
+    ): ImageBitmap? {
+        if (!settings.mascotStickerEnabled) return null
+        val key = stickerCacheKey(settings, bgRevision, maxDimPx)
+        stickerImageCache.get(key)?.let { return it }
+        return stickerCache.get(key)?.takeIf { !it.isRecycled }?.asImageBitmap()?.also {
+            stickerImageCache.put(key, it)
+        }
+    }
+
+    fun loadActiveStickerImageBitmap(
+        context: Context,
+        settings: MonitorSettings,
+        maxDimPx: Int = 192
+    ): ImageBitmap? {
+        if (!settings.mascotStickerEnabled) return null
+        val rev = FlowStorage.getInstance(context).themeBgRevision.value
+        val key = stickerCacheKey(settings, rev, maxDimPx)
+        stickerImageCache.get(key)?.let { return it }
+        return loadActiveStickerBitmap(context, settings, maxDimPx)?.asImageBitmap()?.also {
+            stickerImageCache.put(key, it)
+        }
+    }
+
+    private fun backgroundCacheKey(settings: MonitorSettings, bgRevision: Int, maxDimPx: Int): String =
+        "${settings.themePackId}|${settings.activeBgSource}|$maxDimPx|$bgRevision"
+
+    fun getCachedBackgroundImageBitmap(
+        settings: MonitorSettings,
+        bgRevision: Int,
+        maxDimPx: Int = 360
+    ): ImageBitmap? {
+        val key = backgroundCacheKey(settings, bgRevision, maxDimPx)
+        return backgroundImageCache.get(key)
+    }
+
+    fun loadActiveBackgroundImageBitmap(
+        context: Context,
+        settings: MonitorSettings,
+        maxDimPx: Int = 360
+    ): ImageBitmap? {
+        val rev = FlowStorage.getInstance(context).themeBgRevision.value
+        val key = backgroundCacheKey(settings, rev, maxDimPx)
+        backgroundImageCache.get(key)?.let { return it }
+        return loadActiveBackgroundBitmap(context, settings, maxDimPx)?.asImageBitmap()?.also {
+            backgroundImageCache.put(key, it)
+        }
+    }
+
+    fun getCachedAssetThumbMap(maxDimPx: Int = 260): Map<String, ImageBitmap> {
+        val out = LinkedHashMap<String, ImageBitmap>()
+        for (pack in ThemePackCatalog.packs) {
+            val asset = pack.assetPath ?: continue
+            val cached = thumbImageCache.get("asset:$asset|$maxDimPx") ?: continue
+            out[pack.id] = cached
+        }
+        return out
+    }
+
+    fun loadAssetThumbImageBitmap(
+        context: Context,
+        assetPath: String,
+        maxDimPx: Int = 260
+    ): ImageBitmap? {
+        val key = "asset:$assetPath|$maxDimPx"
+        thumbImageCache.get(key)?.let { return it }
+        return loadAssetThumbnail(context, assetPath, maxDimPx)?.asImageBitmap()?.also {
+            thumbImageCache.put(key, it)
+        }
+    }
+
+    fun getCachedFileThumbImageBitmap(file: File, maxDimPx: Int = 260): ImageBitmap? {
+        val key = "file:${file.name}|${file.lastModified()}|$maxDimPx"
+        return thumbImageCache.get(key)
+    }
+
+    fun loadFileThumbImageBitmap(file: File, maxDimPx: Int = 260): ImageBitmap? {
+        val key = "file:${file.name}|${file.lastModified()}|$maxDimPx"
+        thumbImageCache.get(key)?.let { return it }
+        return loadFileThumbnail(file, maxDimPx)?.asImageBitmap()?.also {
+            thumbImageCache.put(key, it)
+        }
+    }
+
+    fun getCachedGallerySnapshot(bgRevision: Int): Pair<List<File>, Boolean>? {
+        val snap = cachedGallerySnapshot ?: return null
+        return if (snap.first == bgRevision) snap.second to snap.third else null
+    }
+
+    fun updateCachedGallerySnapshot(bgRevision: Int, files: List<File>, hasLegacyWallpaper: Boolean) {
+        cachedGallerySnapshot = Triple(bgRevision, files, hasLegacyWallpaper)
     }
 
     private fun stickerCacheKey(settings: MonitorSettings, bgRevision: Int, maxDimPx: Int): String =

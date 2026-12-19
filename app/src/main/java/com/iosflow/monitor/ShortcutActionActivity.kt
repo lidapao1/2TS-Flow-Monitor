@@ -19,13 +19,14 @@ class ShortcutActionActivity : Activity() {
         val storage = FlowStorage.getInstance(applicationContext)
         when (intent?.action) {
             ACTION_TOGGLE_MONITOR -> {
+                val canRun = FloatWindowService.canRunMonitor(applicationContext, storage.settings.value)
                 if (storage.isOverlayRunning.value) {
                     FloatWindowService.stop(applicationContext)
-                    Toast.makeText(applicationContext, "已关闭 2TS 悬浮窗监控", Toast.LENGTH_SHORT).show()
-                } else if (!Settings.canDrawOverlays(applicationContext) || storage.activeAccount == null) {
+                    Toast.makeText(applicationContext, "已关闭 2TS 流量监控", Toast.LENGTH_SHORT).show()
+                } else if (!canRun || storage.activeAccount == null) {
                     Toast.makeText(
                         applicationContext,
-                        if (!Settings.canDrawOverlays(applicationContext)) "请先授予悬浮窗权限" else "请先添加运营商账号",
+                        if (!canRun) "请先授予悬浮窗权限或切换为仅状态栏模式" else "请先添加运营商账号",
                         Toast.LENGTH_SHORT
                     ).show()
                     packageManager.getLaunchIntentForPackage(packageName)?.apply {
@@ -33,7 +34,7 @@ class ShortcutActionActivity : Activity() {
                     }?.let(::startActivity)
                 } else {
                     FloatWindowService.start(applicationContext)
-                    Toast.makeText(applicationContext, "已开启 2TS 悬浮窗监控", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(applicationContext, "已开启 2TS 流量监控", Toast.LENGTH_SHORT).show()
                 }
             }
 

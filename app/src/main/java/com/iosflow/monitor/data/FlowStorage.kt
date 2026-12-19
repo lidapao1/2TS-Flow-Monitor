@@ -396,32 +396,7 @@ class FlowStorage private constructor(context: Context) {
         }
     }
 
-    private var cachedDailySignMap: MutableMap<String, String> = mutableMapOf()
     private var lastAutoResetDateCache: String = ""
-
-    fun hasSignedInOnDate(accountId: String, dateKey: String): Boolean {
-        if (accountId.isBlank() || dateKey.isBlank()) return false
-        synchronized(lock) {
-            return cachedDailySignMap[accountId] == dateKey
-        }
-    }
-
-    fun markSignedInOnDate(accountId: String, dateKey: String) {
-        if (accountId.isBlank() || dateKey.isBlank()) return
-        synchronized(lock) {
-            cachedDailySignMap[accountId] = dateKey
-            val root = JSONObject()
-            cachedDailySignMap.forEach { (k, v) -> root.put(k, v) }
-            stagePrefString(KEY_DAILY_SIGN_DATE_MAP, root.toString())
-        }
-    }
-
-    fun clearDailySignMarks() {
-        synchronized(lock) {
-            cachedDailySignMap.clear()
-            stagePrefRemovals(KEY_DAILY_SIGN_DATE_MAP)
-        }
-    }
 
     fun getLastAutoResetDate(): String {
         synchronized(lock) {
@@ -548,11 +523,6 @@ class FlowStorage private constructor(context: Context) {
             if (nextOverrides.size != _categoryOverrides.value.size) {
                 _categoryOverrides.value = nextOverrides
                 persistCategoryOverrides(nextOverrides)
-            }
-            if (cachedDailySignMap.remove(id) != null) {
-                val signRoot = JSONObject()
-                cachedDailySignMap.forEach { (k, v) -> signRoot.put(k, v) }
-                stagePrefString(KEY_DAILY_SIGN_DATE_MAP, signRoot.toString())
             }
             _historyByAccount.value = nextHistory
             _dailyStatsByAccount.value = nextDaily
@@ -1276,7 +1246,6 @@ class FlowStorage private constructor(context: Context) {
             _lastErrorByAccount.value = loadedErrors
             _lastQueryError.value = resolvedActiveId?.let { loadedErrors[it] }
             overlayDesiredCache = prefs.getBoolean(KEY_OVERLAY_DESIRED, false)
-            cachedDailySignMap = parseSignDateMap(prefs.getString(KEY_DAILY_SIGN_DATE_MAP, null)).toMutableMap()
             lastAutoResetDateCache = prefs.getString(KEY_LAST_AUTO_RESET_DATE, "") ?: ""
             if (prefs.contains(KEY_BASELINE_SNAPSHOT) ||
                 prefs.contains(KEY_PREVIOUS_SNAPSHOT) ||
@@ -1324,21 +1293,6 @@ class FlowStorage private constructor(context: Context) {
                 }
             }
         }.getOrDefault(emptyList())
-    }
-
-    private fun parseSignDateMap(raw: String?): Map<String, String> {
-        if (raw.isNullOrBlank()) return emptyMap()
-        return runCatching {
-            val root = JSONObject(raw)
-            val out = mutableMapOf<String, String>()
-            val keys = root.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                val v = root.optString(k, "").trim()
-                if (k.isNotBlank() && v.isNotBlank()) out[k] = v
-            }
-            out
-        }.getOrDefault(emptyMap())
     }
 
     private fun persistLastErrors(map: Map<String, String>) {
@@ -1798,7 +1752,6 @@ class FlowStorage private constructor(context: Context) {
         private const val KEY_LAST_ERROR_MAP = "last_error_by_account_json"
         private const val KEY_REQUEST_CACHE_LOGS = "request_cache_logs_json"
         private const val KEY_ERROR_CACHE_LOGS = "error_cache_logs_json"
-        private const val KEY_DAILY_SIGN_DATE_MAP = "daily_sign_date_map_json"
         private const val KEY_LAST_AUTO_RESET_DATE = "last_auto_reset_date_key"
         private const val MAX_HISTORY_PER_ACCOUNT = 60
         private const val MAX_CACHE_LOG_ENTRIES = 30

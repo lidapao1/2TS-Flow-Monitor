@@ -1,13 +1,20 @@
 package com.iosflow.monitor.ui.theme
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.util.LruCache
+import android.view.ViewGroup
 import android.view.WindowInsets as AndroidWindowInsets
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -49,6 +56,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.iosflow.monitor.data.FlowStorage
 import com.iosflow.monitor.model.Carrier
 import com.iosflow.monitor.model.ThemePreference
+import com.iosflow.monitor.ui.components.LiquidBackdropHost
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -154,16 +162,35 @@ fun rememberAdaptiveBottomOrImeInset(): Dp {
 }
 
 @Composable
-fun ConfigureEdgeToEdgeDialogWindow(allowImeResize: Boolean = false) {
-    val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window ?: return
-    SideEffect {
+fun ConfigureEdgeToEdgeDialogWindow(
+    allowImeResize: Boolean = false,
+    disableWindowAnimation: Boolean = true
+) {
+    val view = LocalView.current
+    val dialogWindow = (view.parent as? DialogWindowProvider)?.window ?: return
+    val isDark = LocalLiquidColors.current.isDark
+    // Apply window layout flags synchronously during initial composition BEFORE the first
+    // measure/layout pass so the dialog never renders Frame 1 below the status-bar cutout
+    // and jumps upward by ~42dp on Frame 2.
+    remember(dialogWindow, allowImeResize, disableWindowAnimation) {
         WindowCompat.setDecorFitsSystemWindows(dialogWindow, false)
+        dialogWindow.setBackgroundDrawableResource(android.R.color.transparent)
+        dialogWindow.setLayout(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        if (disableWindowAnimation) {
+            dialogWindow.setWindowAnimations(0)
+        }
         dialogWindow.addFlags(
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
         )
         @Suppress("DEPRECATION")
-        dialogWindow.clearFlags(WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR)
+        dialogWindow.clearFlags(
+            WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR or
+                WindowManager.LayoutParams.FLAG_DIM_BEHIND
+        )
         @Suppress("DEPRECATION")
         dialogWindow.statusBarColor = AndroidColor.TRANSPARENT
         @Suppress("DEPRECATION")
@@ -174,6 +201,7 @@ fun ConfigureEdgeToEdgeDialogWindow(allowImeResize: Boolean = false) {
             else WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
         )
         dialogWindow.attributes = dialogWindow.attributes.apply {
+            dimAmount = 0f
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -183,6 +211,58 @@ fun ConfigureEdgeToEdgeDialogWindow(allowImeResize: Boolean = false) {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
+        true
+    }
+    SideEffect {
+        WindowCompat.getInsetsController(dialogWindow, view).apply {
+            isAppearanceLightStatusBars = !isDark
+            isAppearanceLightNavigationBars = !isDark
+        }
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+/**
+ * In-window full-screen sub-page host rendered directly inside [MainActivity]'s already
+ * edge-to-edge window. Eliminates separate Android [android.app.Dialog] window creation,
+ * OEM dialog bounce animations, and first-frame status-bar/cutout relayout jumps.
+ */
+@Composable
+fun FullScreenSubPageHost(
+    onDismiss: () -> Unit,
+    overlayHeader: (@Composable BoxScope.() -> Unit)? = null,
+    content: @Composable BoxScope.() -> Unit
+) {
+    BackHandler(onBack = onDismiss)
+    val consumeTouchSource = remember { MutableInteractionSource() }
+    val rootMod = Modifier
+        .fillMaxSize()
+        .clickable(
+            interactionSource = consumeTouchSource,
+            indication = null,
+            onClick = {}
+        )
+    if (overlayHeader != null) {
+        LiquidBackdropHost(
+            modifier = rootMod,
+            backdropContent = {
+                LiquidBackground(
+                    modifier = Modifier.fillMaxSize(),
+                    content = content
+                )
+            },
+            overlayContent = overlayHeader
+        )
+    } else {
+        LiquidBackground(
+            modifier = rootMod,
+            content = content
+        )
     }
 }
 
@@ -290,6 +370,17 @@ fun LiquidGlassTheme(
         20.dp
     )
 
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = view.context.findActivity()?.window ?: return@SideEffect
+            WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = !isDark
+                isAppearanceLightNavigationBars = !isDark
+            }
+        }
+    }
+
     CompositionLocalProvider(
         LocalLiquidColors provides liquidColors,
         LocalSafeInsets provides SafeSystemInsets(top = safeTop, bottom = safeBottom)
@@ -301,7 +392,7 @@ fun LiquidGlassTheme(
     }
 }
 
-private val BlurredWallpaperCache = object : LruCache<String, ImageBitmap>(6) {}
+private val BlurredWallpaperCache = object : LruCache<String, ImageBitmap>(2) {}
 
 @Composable
 fun LiquidBackground(

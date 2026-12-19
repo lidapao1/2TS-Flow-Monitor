@@ -286,6 +286,10 @@ internal object BackupCodec {
         put("overlayBgImageAlphaPermille", s.overlayBgImageAlphaPermille)
         put("mascotStickerEnabled", s.mascotStickerEnabled)
         put("customStickerUsed", s.customStickerUsed)
+        put("monitorDisplayMode", s.monitorDisplayMode)
+        put("statusBarIconMode", s.statusBarIconMode)
+        put("richNotificationCardEnabled", s.richNotificationCardEnabled)
+        put("dailyUsageLimitMb", if (s.dailyUsageLimitMb.isNaN() || s.dailyUsageLimitMb.isInfinite()) 0.0 else s.dailyUsageLimitMb)
     }
 
     fun parseSettings(raw: String): MonitorSettings {
@@ -303,6 +307,8 @@ internal object BackupCodec {
         val safeLowQuota = if (lowQuotaRaw.isNaN() || lowQuotaRaw.isInfinite()) 0.0 else lowQuotaRaw
         val stepRaw = obj.optDouble("alertThresholdStepMb", 0.0)
         val safeStep = if (stepRaw.isNaN() || stepRaw.isInfinite()) 0.0 else stepRaw
+        val dailyLimitRaw = obj.optDouble("dailyUsageLimitMb", 0.0)
+        val safeDailyLimit = if (dailyLimitRaw.isNaN() || dailyLimitRaw.isInfinite()) 0.0 else dailyLimitRaw
         val defaults = MonitorSettings()
         return MonitorSettings(
             refreshIntervalSec = obj.optInt("refreshIntervalSec", 30).coerceAtLeast(5),
@@ -391,7 +397,11 @@ internal object BackupCodec {
             overlayBgImageEnabled = obj.optBoolean("overlayBgImageEnabled", defaults.overlayBgImageEnabled),
             overlayBgImageAlphaPermille = obj.optInt("overlayBgImageAlphaPermille", defaults.overlayBgImageAlphaPermille).coerceIn(100, 850),
             mascotStickerEnabled = obj.optBoolean("mascotStickerEnabled", defaults.mascotStickerEnabled),
-            customStickerUsed = obj.optBoolean("customStickerUsed", defaults.customStickerUsed)
+            customStickerUsed = obj.optBoolean("customStickerUsed", defaults.customStickerUsed),
+            monitorDisplayMode = obj.optInt("monitorDisplayMode", defaults.monitorDisplayMode).coerceIn(0, 2),
+            statusBarIconMode = obj.optInt("statusBarIconMode", defaults.statusBarIconMode).coerceIn(0, 4),
+            richNotificationCardEnabled = obj.optBoolean("richNotificationCardEnabled", defaults.richNotificationCardEnabled),
+            dailyUsageLimitMb = safeDailyLimit.coerceAtLeast(0.0)
         )
     }
 

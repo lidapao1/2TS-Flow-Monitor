@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
@@ -19,6 +20,7 @@ import com.iosflow.monitor.network.RedactedLogFormatter
 import com.iosflow.monitor.model.Carrier
 import com.iosflow.monitor.model.CarrierAccount
 import com.iosflow.monitor.model.QueryResult
+import com.iosflow.monitor.network.CmccAppDirectAuth
 import com.iosflow.monitor.network.KeepAliveCookieInspector
 import com.iosflow.monitor.network.MobileClient
 import com.iosflow.monitor.network.MultiCarrierRepository
@@ -40,10 +42,28 @@ object KeepAliveScheduler {
     const val JOB_ID = 202601
     private const val ALARM_REQ_CODE = 202602
     private const val ACTION_HEARTBEAT = "com.iosflow.monitor.action.KEEP_ALIVE_HEARTBEAT"
-    private const val ALARM_INTERVAL_MS = 4 * 60_000L
+    internal const val H5_ALARM_INTERVAL_MS = 4 * 60_000L
+    internal const val APP_LONG_LIVED_ALARM_INTERVAL_MS = 12 * 60_000L
     private const val MOBILE_MIN_PING_GAP_MS = 3 * 60_000L
 
     private val lastHeartbeatByAccount = ConcurrentHashMap<String, Long>()
+
+    internal fun hasLongLivedMobileAppToken(account: CarrierAccount): Boolean {
+        if (account.carrier != Carrier.MOBILE) return false
+        val cleanToken = account.token.trim()
+        if (cleanToken.isBlank()) return false
+        return cleanToken.startsWith(CmccAppDirectAuth.TOKEN_PREFIX) ||
+            CmccAppDirectAuth.tryParseRefreshToken(cleanToken) != null ||
+            MobileClient.tryParseCmccAutoLoginEnvelope(cleanToken) != null
+    }
+
+    internal fun resolveAdaptiveAlarmIntervalMs(accounts: List<CarrierAccount>): Long {
+        val mobileKeepAliveAccounts = accounts.filter {
+            KeepAliveCookieInspector.hasMobileKeepAliveMaterial(it)
+        }
+        val needsFrequentH5Heartbeat = mobileKeepAliveAccounts.any { !hasLongLivedMobileAppToken(it) }
+        return if (needsFrequentH5Heartbeat) H5_ALARM_INTERVAL_MS else APP_LONG_LIVED_ALARM_INTERVAL_MS
+    }
 
     internal fun shouldArmKeepAlive(
         isOverlayDesired: Boolean,
@@ -55,7 +75,8 @@ object KeepAliveScheduler {
     fun ensureScheduled(context: Context, storageOverride: FlowStorage? = null) {
         val appCtx = context.applicationContext
         val storage = storageOverride ?: FlowStorage.getInstance(appCtx)
-        if (!shouldArmKeepAlive(storage.isOverlayDesired(), storage.accounts.value)) {
+        val accounts = storage.accounts.value
+        if (!shouldArmKeepAlive(storage.isOverlayDesired(), accounts)) {
             cancelAll(appCtx)
             return
         }
@@ -73,7 +94,7 @@ object KeepAliveScheduler {
                 js.schedule(jobInfo)
             }
         }
-        scheduleNextAlarm(appCtx, ALARM_INTERVAL_MS)
+        scheduleNextAlarm(appCtx, resolveAdaptiveAlarmIntervalMs(accounts))
     }
 
     fun cancelAll(context: Context) {
@@ -87,12 +108,13 @@ object KeepAliveScheduler {
         }
     }
 
-    fun scheduleNextAlarm(context: Context, delayMs: Long = ALARM_INTERVAL_MS) {
+    fun scheduleNextAlarm(context: Context, delayMs: Long? = null) {
         val appCtx = context.applicationContext
+        val effectiveDelayMs = delayMs ?: resolveAdaptiveAlarmIntervalMs(FlowStorage.getInstance(appCtx).accounts.value)
         runCatching {
             val am = appCtx.getSystemService(AlarmManager::class.java) ?: return
             val pi = buildAlarmPendingIntent(appCtx)
-            val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(1_500L)
+            val triggerAt = SystemClock.elapsedRealtime() + effectiveDelayMs.coerceAtLeast(1_500L)
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S && am.canScheduleExactAlarms()) {
                 am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
             } else {
@@ -121,10 +143,10 @@ object KeepAliveScheduler {
             return
         }
 
-        // Auto-resurrect overlay if user desired it running and OS cleared the process
+        // Auto-resurrect monitor if user desired it running and OS cleared the process
         if (storage.isOverlayDesired() &&
             !storage.isOverlayRunning.value &&
-            Settings.canDrawOverlays(appCtx) &&
+            FloatWindowService.canRunMonitor(appCtx, storage.settings.value) &&
             storage.activeAccount != null
         ) {
             runCatching { FloatWindowService.start(appCtx) }
@@ -135,14 +157,38 @@ object KeepAliveScheduler {
         }
         if (mobileAccounts.isEmpty()) return
 
+        val settings = storage.settings.value
+        if (source != "ForceVerify" && settings.networkStateAutoPause) {
+            val hasActiveNetwork = runCatching {
+                appCtx.getSystemService(ConnectivityManager::class.java)?.activeNetwork != null
+            }.getOrDefault(true)
+            if (!hasActiveNetwork) {
+                Log.i("2TSCellularReauth", "tick[$source] skipped: offline & networkStateAutoPause")
+                return
+            }
+        }
+
+        val isScreenInteractive = runCatching {
+            appCtx.getSystemService(PowerManager::class.java)?.isInteractive != false
+        }.getOrDefault(true)
+        val preferLightweightPingForActive =
+            !isScreenInteractive &&
+                (settings.screenOffSlowPoll || settings.energySavingHideWhenScreenOff) &&
+                source != "ForceVerify"
+
         val now = System.currentTimeMillis()
         val activeId = storage.activeAccountId.value
         val overlayActive = storage.isOverlayRunning.value
 
         for (acc in mobileAccounts) {
             val latestTs = maxOf(acc.lastRefreshTime, lastHeartbeatByAccount[acc.id] ?: 0L)
-            if (acc.id == activeId) {
-                if (overlayActive && (now - latestTs) < MOBILE_MIN_PING_GAP_MS) {
+            val minGapMs = if (!isScreenInteractive && hasLongLivedMobileAppToken(acc)) {
+                10 * 60_000L
+            } else {
+                MOBILE_MIN_PING_GAP_MS
+            }
+            if (acc.id == activeId && !preferLightweightPingForActive) {
+                if (overlayActive && (now - latestTs) < minGapMs) {
                     Log.i("2TSCellularReauth", "tick[$source] active skipped gap=${(now - latestTs) / 1000}s")
                     continue
                 }
@@ -173,8 +219,8 @@ object KeepAliveScheduler {
                     }
                 }
             } else {
-                if (source != "ForceVerify" && (now - latestTs) < MOBILE_MIN_PING_GAP_MS) {
-                    Log.i("2TSCellularReauth", "tick[$source] secondary skipped gap=${(now - latestTs) / 1000}s")
+                if (source != "ForceVerify" && (now - latestTs) < minGapMs) {
+                    Log.i("2TSCellularReauth", "tick[$source] lightweight skipped gap=${(now - latestTs) / 1000}s")
                     continue
                 }
                 val outcome = MultiCarrierRepository.withAccountLock(acc.id) {

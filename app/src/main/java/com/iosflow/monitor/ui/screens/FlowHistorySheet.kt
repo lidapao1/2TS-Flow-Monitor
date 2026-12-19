@@ -1,6 +1,7 @@
 package com.iosflow.monitor.ui.screens
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -9,6 +10,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,12 +25,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Timeline
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -43,15 +48,22 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import com.iosflow.monitor.data.AppTrafficRankingHelper
+import com.iosflow.monitor.data.AppTrafficUsageItem
+import com.iosflow.monitor.data.DeviceDailyTraffic
+import com.iosflow.monitor.data.DeviceTrafficTracker
 import com.iosflow.monitor.data.FlowCalculator
 import com.iosflow.monitor.data.FlowStorage
 import com.iosflow.monitor.model.CarrierAccount
@@ -60,13 +72,17 @@ import com.iosflow.monitor.model.FlowHistoryEntry
 import com.iosflow.monitor.model.FlowSnapshot
 import com.iosflow.monitor.ui.components.IosAlertDialog
 import com.iosflow.monitor.ui.components.IosSegmentedControl
-import com.iosflow.monitor.ui.theme.LiquidBackground
 import com.iosflow.monitor.ui.components.LiquidGlassCard
-import com.iosflow.monitor.ui.theme.ConfigureEdgeToEdgeDialogWindow
+import com.iosflow.monitor.ui.components.LiquidPillButton
+import com.iosflow.monitor.ui.components.LiquidRealGlassBox
+import com.iosflow.monitor.ui.components.LiquidSubPageGlassHeader
+import com.iosflow.monitor.ui.theme.FullScreenSubPageHost
 import com.iosflow.monitor.ui.theme.LocalLiquidColors
 import com.iosflow.monitor.ui.theme.rememberAdaptiveNavInset
 import com.iosflow.monitor.ui.theme.rememberAdaptiveTopInset
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -123,98 +139,70 @@ fun FlowHistorySheet(
         }
     }
 
-    val barBg = colors.glassSurfaceStrong.copy(alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.88f))
+    val topInset = rememberAdaptiveTopInset()
+    val navInset = rememberAdaptiveNavInset()
+    val canClearCurrentTab = when (tabMode) {
+        1 -> dailyStats.isNotEmpty()
+        0 -> history.isNotEmpty()
+        else -> false
+    }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
-    ) {
-        ConfigureEdgeToEdgeDialogWindow(allowImeResize = false)
-        val topInset = rememberAdaptiveTopInset()
-        val navInset = rememberAdaptiveNavInset()
-
-        LiquidBackground(modifier = Modifier.fillMaxSize()) {
-            Column(modifier = Modifier.fillMaxSize()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(barBg)
-                    .padding(top = topInset)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .padding(horizontal = 16.dp)
-                ) {
-                    Text(
-                        text = "关闭",
-                        color = colors.accentBlue,
-                        fontSize = 16.sp,
-                        modifier = Modifier
-                            .align(Alignment.CenterStart)
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable(onClick = onDismiss)
-                            .padding(vertical = 6.dp, horizontal = 2.dp)
-                    )
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .padding(horizontal = 64.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
+    FullScreenSubPageHost(
+        onDismiss = onDismiss,
+        overlayHeader = {
+            LiquidSubPageGlassHeader(
+                title = "跳点与免流历史",
+                subtitle = accountDisplayTitle,
+                backText = "关闭",
+                onBack = onDismiss,
+                modifier = Modifier.align(Alignment.TopCenter),
+                trailingContent = {
+                    LiquidRealGlassBox(
+                        shape = CircleShape,
+                        blurRadius = 18.dp,
+                        tintColor = if (colors.isDark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.56f),
+                        modifier = Modifier.clickable(enabled = canClearCurrentTab) {
+                            showClearConfirm = true
+                        }
                     ) {
                         Text(
-                            text = "跳点与免流历史",
-                            color = colors.textPrimary,
-                            fontSize = 16.sp,
+                            text = "清空",
+                            color = if (canClearCurrentTab) colors.accentRed else colors.textTertiary,
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
-                            maxLines = 1
-                        )
-                        Text(
-                            text = accountDisplayTitle,
-                            color = colors.textSecondary,
-                            fontSize = 11.sp,
-                            maxLines = 1
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
                     }
-                    val canClearCurrentTab = if (tabMode == 1) dailyStats.isNotEmpty() else history.isNotEmpty()
-                    Text(
-                        text = "清空",
-                        color = if (canClearCurrentTab) colors.accentRed else colors.textTertiary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable(enabled = canClearCurrentTab) {
-                                showClearConfirm = true
-                            }
-                            .padding(vertical = 6.dp, horizontal = 2.dp)
-                    )
                 }
-                HorizontalDivider(thickness = 0.5.dp, color = colors.dividerColor)
+            )
+        }
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = topInset + 64.dp,
+                bottom = navInset + 24.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item {
+                IosSegmentedControl(
+                    items = listOf("实时轮询", "每日账单", "本机与排行"),
+                    selectedIndex = tabMode,
+                    onSelect = { tabMode = it }
+                )
             }
 
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                item {
-                    Spacer(Modifier.height(4.dp))
-                    IosSegmentedControl(
-                        items = listOf("实时轮询明细", "每日账单趋势"),
-                        selectedIndex = tabMode,
-                        onSelect = { tabMode = it }
-                    )
-                }
-
-                if (tabMode == 1) {
+                if (tabMode == 2) {
+                    item {
+                        DeviceAndAppTrafficTabContent(
+                            todayCarrierJumpMb = dailyStats.lastOrNull { it.dateKey == todayKey }?.domesticDeltaMb
+                                ?: totalJumpMb
+                        )
+                    }
+                } else if (tabMode == 1) {
                     val exactTodayStat = dailyStats.lastOrNull { it.dateKey == todayKey }
                     val displayStat = exactTodayStat ?: dailyStats.lastOrNull()
                     val statDayPrefix = if (exactTodayStat != null || displayStat == null) {
@@ -551,11 +539,6 @@ fun FlowHistorySheet(
                 }
                 }
 
-                item {
-                    Spacer(Modifier.height(navInset + 20.dp))
-                }
-            }
-        }
         }
     }
 
@@ -577,6 +560,328 @@ fun FlowHistorySheet(
             dismissText = "取消",
             onDismiss = { showClearConfirm = false }
         )
+    }
+}
+
+@Composable
+private fun DeviceAndAppTrafficTabContent(
+    todayCarrierJumpMb: Double
+) {
+    val colors = LocalLiquidColors.current
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var refreshSeq by remember { mutableIntStateOf(0) }
+    var rankNetworkTab by remember { mutableIntStateOf(0) } // 0 = 蜂窝数据, 1 = Wi-Fi
+    var hasUsageAccess by remember { mutableStateOf(AppTrafficRankingHelper.hasUsageAccessPermission(context)) }
+    var todayDeviceTraffic by remember { mutableStateOf<DeviceDailyTraffic?>(null) }
+    var appRankingList by remember { mutableStateOf<List<AppTrafficUsageItem>>(emptyList()) }
+    var isLoadingApps by remember { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasUsageAccess = AppTrafficRankingHelper.hasUsageAccessPermission(context)
+                refreshSeq++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(refreshSeq, rankNetworkTab, hasUsageAccess) {
+        isLoadingApps = hasUsageAccess
+        withContext(Dispatchers.IO) {
+            val (today, _) = DeviceTrafficTracker.sampleTodayAndHistory(context)
+            val apps = if (hasUsageAccess) {
+                AppTrafficRankingHelper.queryTodayTopApps(
+                    context = context,
+                    cellular = (rankNetworkTab == 0),
+                    limit = 18
+                )
+            } else {
+                emptyList()
+            }
+            todayDeviceTraffic = today
+            appRankingList = apps
+        }
+        isLoadingApps = false
+    }
+
+    val cellMb = todayDeviceTraffic?.cellularMb ?: 0.0
+    val wifiMb = todayDeviceTraffic?.wifiMb ?: 0.0
+    val totalLocalMb = (cellMb + wifiMb).coerceAtLeast(0.001)
+    val cellFraction = (cellMb / totalLocalMb).toFloat().coerceIn(0f, 1f)
+    val comparison = remember(cellMb, todayCarrierJumpMb) {
+        DeviceTrafficTracker.computeRealFreeFlowComparison(
+            localCellularMb = cellMb,
+            carrierDomesticJumpMb = todayCarrierJumpMb
+        )
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // Card 1: 本机今日蜂窝 vs Wi-Fi & 真实免流省流率对比
+        LiquidGlassCard(cornerRadius = 18.dp, strong = true) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "本机今日网卡流量 & 实测省流对比",
+                        color = colors.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.accentBlue.copy(alpha = 0.12f))
+                            .clickable { refreshSeq++ }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            tint = colors.accentBlue,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = "刷新",
+                            color = colors.accentBlue,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    HistoryStatPill(
+                        label = "本机蜂窝消耗",
+                        value = formatHistoryMb(cellMb),
+                        valueColor = colors.accentBlue,
+                        modifier = Modifier.weight(1f)
+                    )
+                    HistoryStatPill(
+                        label = "本机 Wi-Fi",
+                        value = formatHistoryMb(wifiMb),
+                        valueColor = colors.accentCyan,
+                        modifier = Modifier.weight(1f)
+                    )
+                    HistoryStatPill(
+                        label = "实测省流率",
+                        value = String.format(Locale.US, "%.1f%%", comparison.realFreeRatePct),
+                        valueColor = colors.accentGreen,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // Dual cellular vs Wi-Fi proportion bar
+                if (cellMb + wifiMb >= 0.05) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(7.dp)
+                            .clip(CircleShape)
+                            .background(colors.accentCyan.copy(alpha = 0.35f))
+                    ) {
+                        if (cellFraction > 0.01f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(cellFraction)
+                                    .height(7.dp)
+                                    .background(colors.accentBlue)
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = comparison.summaryText,
+                    color = colors.textSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+            }
+        }
+
+        // Card 2: 今日应用流量消耗排行 (按需查询，零后台耗电)
+        LiquidGlassCard(cornerRadius = 18.dp, strong = true) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "今日应用流量消耗排行（排查偷跑跳点应用）",
+                    color = colors.textPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                IosSegmentedControl(
+                    items = listOf("蜂窝移动数据", "Wi-Fi 网络"),
+                    selectedIndex = rankNetworkTab,
+                    onSelect = { rankNetworkTab = it }
+                )
+
+                if (!hasUsageAccess) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "授权「使用情况访问」后，可按需读取系统今日各应用蜂窝与 Wi-Fi 消耗排行，精准定位后台偷跑通用流量的应用（仅打开本页时读取，零后台常驻耗电）。",
+                            color = colors.textSecondary,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp
+                        )
+                        LiquidPillButton(
+                            text = "授权查看应用流量排行",
+                            tint = colors.accentBlue,
+                            filled = true,
+                            onClick = { AppTrafficRankingHelper.openUsageAccessSettings(context) }
+                        )
+                    }
+                } else if (isLoadingApps) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "正在汇总今日应用流量消耗…",
+                            color = colors.textSecondary,
+                            fontSize = 12.5.sp
+                        )
+                    }
+                } else if (appRankingList.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (rankNetworkTab == 0) "今日暂无应用蜂窝数据消耗记录" else "今日暂无应用 Wi-Fi 消耗记录",
+                            color = colors.textSecondary,
+                            fontSize = 12.5.sp
+                        )
+                    }
+                } else {
+                    appRankingList.forEachIndexed { index, item ->
+                        if (index > 0) {
+                            HorizontalDivider(thickness = 0.5.dp, color = colors.dividerColor)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (item.iconBitmap != null) {
+                                Image(
+                                    bitmap = item.iconBitmap,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(9.dp))
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(colors.accentBlue.copy(alpha = 0.14f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Apps,
+                                        contentDescription = null,
+                                        tint = colors.accentBlue,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${index + 1}. ${item.appName}",
+                                        color = colors.textPrimary,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = formatHistoryMb(item.totalMb),
+                                        color = if (rankNetworkTab == 0) colors.accentBlue else colors.accentCyan,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        style = TextStyle(fontFeatureSettings = "tnum")
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(3.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(5.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.pillTrack)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(item.shareFraction)
+                                                .height(5.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (rankNetworkTab == 0) colors.accentBlue else colors.accentCyan
+                                                )
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = "↓${formatHistoryMb(item.rxBytes / 1048576.0)} ↑${formatHistoryMb(item.txBytes / 1048576.0)}",
+                                        color = colors.textTertiary,
+                                        fontSize = 10.5.sp,
+                                        style = TextStyle(fontFeatureSettings = "tnum")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

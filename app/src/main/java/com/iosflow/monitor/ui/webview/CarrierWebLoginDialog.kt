@@ -86,8 +86,8 @@ private fun quickUrlsFor(carrier: Carrier): List<QuickCarrierUrl> = when (carrie
         )
     )
     Carrier.TELECOM -> listOf(
-        QuickCarrierUrl("电信网厅", "https://e.dlife.cn/wap/mine/showIndex.do"),
-        QuickCarrierUrl("个人中心", "https://www.189.cn/dqmh/my189/initMy189home.do")
+        QuickCarrierUrl("个人中心", "https://www.189.cn/dqmh/my189/initMy189home.do"),
+        QuickCarrierUrl("天翼账号", "https://e.189.cn/index.do")
     )
     Carrier.MOBILE -> listOf(
         QuickCarrierUrl(
@@ -944,7 +944,10 @@ internal fun resolveCarrierWebLoginUserAgent(carrier: Carrier, targetUrl: String
             }
         }
         Carrier.UNICOM -> DESKTOP_CHROME_UA
-        Carrier.TELECOM -> MOBILE_WEBVIEW_UA
+        Carrier.TELECOM -> {
+            val lower = targetUrl?.trim()?.lowercase().orEmpty()
+            if (lower.contains("://www.189.cn")) DESKTOP_CHROME_UA else MOBILE_WEBVIEW_UA
+        }
     }
 }
 

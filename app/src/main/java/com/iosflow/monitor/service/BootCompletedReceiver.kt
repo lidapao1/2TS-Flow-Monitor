@@ -36,7 +36,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
             autoStartOnBoot = settings.autoStartOnBoot
         )
         if (!shouldStart) return
-        if (!Settings.canDrawOverlays(appContext)) return
+        if (!FloatWindowService.canRunMonitor(appContext, settings)) return
         if (storage.activeAccount == null) return
         runCatching { FloatWindowService.start(appContext) }
     }

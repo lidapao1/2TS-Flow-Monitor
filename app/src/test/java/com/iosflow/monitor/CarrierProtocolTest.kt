@@ -73,48 +73,6 @@ class CarrierProtocolTest {
     }
 
     @Test
-    fun unicomParseOnlineRecordJson_parsesRecordsAndNormalizesWarmTip() {
-        val raw = """
-            {
-              "code": "0000",
-              "data": {
-                "queryTime": "2026-12-16 23:40:00",
-                "onlineRecordNum": 2,
-                "warmTip": "第一行提示<br/>第二行提示<br>第三行",
-                "onlineRecord": [
-                  {"flowType": "定向免流", "webSite": "v.qq.com", "urlType": "视频", "startTime": "23:10:00"},
-                  {"flowType": "国内通用", "webSite": "example.com", "urlType": "网页", "startTime": "23:12:00"}
-                ]
-              }
-            }
-        """.trimIndent()
-        val res = UnicomClient.parseOnlineRecordJson(raw)
-        assertTrue(res.isSuccess)
-        val report = res.getOrThrow()
-        assertEquals(2, report.totalCount)
-        assertEquals(2, report.records.size)
-        assertEquals("定向免流", report.records[0].flowType)
-        assertEquals("v.qq.com", report.records[0].webSite)
-        assertTrue(report.warmTip.contains("\n"))
-        assertFalse(report.warmTip.contains("<br"))
-    }
-
-    @Test
-    fun unicomParseOnlineRecordJson_detects999999AuthExpiredSentinel() {
-        val res = UnicomClient.parseOnlineRecordJson("999999")
-        assertTrue(res.isFailure)
-        assertEquals("AUTH_999999", res.exceptionOrNull()?.message)
-    }
-
-    @Test
-    fun unicomParseOnlineRecordJson_extractsBusinessRspDescError() {
-        val raw = """{"code":"9001","data":{"rspdesc":"系统繁忙，请稍后再试"}}"""
-        val res = UnicomClient.parseOnlineRecordJson(raw)
-        assertTrue(res.isFailure)
-        assertEquals("系统繁忙，请稍后再试", res.exceptionOrNull()?.message)
-    }
-
-    @Test
     fun unicomParseFlowResponse_excludesInPlanAndUnsharedVoiceAndSmsFromTraffic() {
         val acc = CarrierAccount(
             id = "u_voice_test",
@@ -911,34 +869,7 @@ class CarrierProtocolTest {
     }
 
     @Test
-    fun wave8Fixes_unicomClashAntiLeakRuleGeneration() {
-        val records = listOf(
-            UnicomClient.OnlineRecordEntry("定向免流", "m.client.10010.com", "HTTP", "10:00"),
-            UnicomClient.OnlineRecordEntry("专属流量", "pull.free.video.10010.com", "HTTPS", "10:01"),
-            UnicomClient.OnlineRecordEntry("国内通用", "https://api.weibo.cn:443/v2/feed", "HTTPS", "10:02"),
-            UnicomClient.OnlineRecordEntry("国内通用", "api.weibo.cn", "HTTPS", "10:03"),
-            UnicomClient.OnlineRecordEntry("国内通用", "1.2.3.4:8080", "TCP", "10:04"),
-            UnicomClient.OnlineRecordEntry("国内通用", "invalidhost", "DNS", "10:05")
-        )
-        val rules = UnicomClient.buildClashAntiLeakRules(records)
-        assertTrue(rules.contains("共 2 条"))
-        assertTrue(rules.contains("DOMAIN-SUFFIX,api.weibo.cn,PROXY"))
-        assertTrue(rules.contains("IP-CIDR,1.2.3.4/32,PROXY,no-resolve"))
-        assertFalse(rules.contains("m.client.10010.com"))
-        assertFalse(rules.contains("invalidhost"))
-        assertTrue(rules.indexOf("api.weibo.cn") < rules.indexOf("1.2.3.4"))
-
-        val exemptOnly = listOf(
-            UnicomClient.OnlineRecordEntry("定向免流", "v.qq.com", "HTTPS", "10:10")
-        )
-        assertEquals("", UnicomClient.buildClashAntiLeakRules(exemptOnly))
-    }
-
-    @Test
-    fun wave9Fixes_onlineRecordZeroPaddingAndShareableSnapshotSummary() {
-        assertEquals(Triple("2027", "01", "05"), UnicomClient.formatOnlineRecordDateParts(2027, 1, 5))
-        assertEquals(Triple("2026", "12", "18"), UnicomClient.formatOnlineRecordDateParts(2026, 12, 18))
-
+    fun wave9Fixes_shareableSnapshotSummary() {
         val snap = FlowSnapshot(
             accountId = "u1",
             carrier = Carrier.UNICOM,

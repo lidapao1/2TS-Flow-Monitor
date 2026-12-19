@@ -21,7 +21,6 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Public
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -283,7 +282,6 @@ internal fun NetworkIpDashboardCard(
     switchIpNotice: String?,
     onToggleMaskIp: () -> Unit,
     onSwitchIp: () -> Unit,
-    onRefresh: () -> Unit,
     onCopyEndpoint: (String, IpEndpointInfo) -> Unit
 ) {
     val colors = LocalLiquidColors.current
@@ -391,37 +389,6 @@ internal fun NetworkIpDashboardCard(
                         Text(
                             text = if (isSwitchingIp) "切换中" else "切IP",
                             color = colors.accentOrange,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(colors.accentBlue.copy(alpha = 0.12f))
-                            .clickable(enabled = !state.isLoading, onClick = onRefresh)
-                            .padding(horizontal = 9.dp, vertical = 4.dp)
-                    ) {
-                        if (state.isLoading) {
-                            CircularProgressIndicator(
-                                color = colors.accentBlue,
-                                strokeWidth = 1.6.dp,
-                                modifier = Modifier.size(12.dp)
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "刷新IP",
-                                tint = colors.accentBlue,
-                                modifier = Modifier.size(13.dp)
-                            )
-                        }
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = if (state.isLoading) "检测中" else "刷新IP",
-                            color = colors.accentBlue,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold
                         )

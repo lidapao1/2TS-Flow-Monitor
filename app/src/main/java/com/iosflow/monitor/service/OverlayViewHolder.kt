@@ -219,6 +219,7 @@ internal class OverlayViewHolder(
             val forceExpandedBackdrop = isExpanded && Color.alpha(rawBgArgb) < 0xE6
             val bgArgb = if (forceExpandedBackdrop) expandedSolidBgArgb else rawBgArgb
             val bgAlpha = Color.alpha(bgArgb)
+            val needsContrastShadow = !forceExpandedBackdrop && bgAlpha < 0x55
             val strokeColor = when {
                 forceExpandedBackdrop -> if (settings.touchThrough) Color.parseColor("#4D64D2FF") else Color.parseColor("#2EFFFFFF")
                 !settings.overlayBorderEnabled -> Color.TRANSPARENT
@@ -299,7 +300,7 @@ internal class OverlayViewHolder(
                 expandedCustomLinesContainer.visibility = View.VISIBLE
                 expandedActionsRow.visibility = if (settings.showExpandedActionButtons) View.VISIBLE else View.GONE
                 val lines = OverlayTemplateEngine.render(settings.customOpenTemplate, tplCtx)
-                populateCustomLinesContainer(expandedCustomLinesContainer, lines, textSp, defaultTextColor, lineMult)
+                populateCustomLinesContainer(expandedCustomLinesContainer, lines, textSp, defaultTextColor, lineMult, needsContrastShadow = false)
                 refreshBtn.text = if (isRefreshingNow) "刷新中…" else "刷新"
                 refreshBtn.isEnabled = !isRefreshingNow
             } else {
@@ -313,7 +314,7 @@ internal class OverlayViewHolder(
                 customLinesContainer.visibility = View.VISIBLE
                 val tpl = if (isMiniCollapsed) settings.customSuccinctTemplate else settings.customCloseTemplate
                 val lines = OverlayTemplateEngine.render(tpl, tplCtx)
-                populateCustomLinesContainer(customLinesContainer, lines, textSp, defaultTextColor, lineMult)
+                populateCustomLinesContainer(customLinesContainer, lines, textSp, defaultTextColor, lineMult, needsContrastShadow = needsContrastShadow)
             }
             return true
         }
@@ -698,10 +699,14 @@ internal class OverlayViewHolder(
 
         contentColumn = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
         }
 
         compactContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
         }
 
         compactRow = LinearLayout(context).apply {
@@ -850,6 +855,8 @@ internal class OverlayViewHolder(
 
         customLinesContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
             visibility = View.GONE
         }
         compactContainer.addView(
@@ -1072,7 +1079,8 @@ internal class OverlayViewHolder(
         lines: List<OverlayTemplateEngine.ParsedOverlayLine>,
         textSizeSp: Float,
         defaultTextColor: Int,
-        lineSpacingMult: Float
+        lineSpacingMult: Float,
+        needsContrastShadow: Boolean = false
     ) {
         val extraPadPx = ((lineSpacingMult - 1.0f) * dp(6)).toInt().coerceAtLeast(0)
         val compactGapPx = if (lineSpacingMult < 0.98f) -dp(1) else extraPadPx
@@ -1115,6 +1123,11 @@ internal class OverlayViewHolder(
                 tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
                 tv.setTextColor(defaultTextColor)
                 tv.setLineSpacing(0f, lineSpacingMult)
+                if (needsContrastShadow) {
+                    tv.setShadowLayer(dpF(3.5f), 0f, dpF(1f), 0xD9000000.toInt())
+                } else {
+                    tv.setShadowLayer(0f, 0f, 0f, 0)
+                }
                 tv.setPadding(0, 0, 0, bottomPad)
                 tv.text = buildSpannableFromSegments(segs)
             } else {
@@ -1124,6 +1137,8 @@ internal class OverlayViewHolder(
                     LinearLayout(context).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
+                        clipChildren = false
+                        clipToPadding = false
                     }.also {
                         container.addView(
                             it,
@@ -1164,6 +1179,11 @@ internal class OverlayViewHolder(
                     tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
                     tv.setTextColor(defaultTextColor)
                     tv.setLineSpacing(0f, lineSpacingMult)
+                    if (needsContrastShadow) {
+                        tv.setShadowLayer(dpF(3.5f), 0f, dpF(1f), 0xD9000000.toInt())
+                    } else {
+                        tv.setShadowLayer(0f, 0f, 0f, 0)
+                    }
                     tv.text = buildSpannableFromSegments(col.segments)
                 }
             }

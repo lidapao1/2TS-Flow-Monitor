@@ -56,7 +56,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -106,36 +105,58 @@ fun AppearanceSettingsSheet(
     val bgRevision by storage.themeBgRevision.collectAsStateWithLifecycle()
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    var hasCustomWallpaper by remember { mutableStateOf(false) }
-    var galleryFiles by remember { mutableStateOf<List<File>>(emptyList()) }
-    var themeThumbnails by remember { mutableStateOf<Map<String, ImageBitmap>>(emptyMap()) }
-    var galleryThumbnails by remember { mutableStateOf<Map<String, ImageBitmap>>(emptyMap()) }
+    val cachedGallerySnap = remember(bgRevision) { ThemeBitmapLoader.getCachedGallerySnapshot(bgRevision) }
+    var hasCustomWallpaper by remember(bgRevision) {
+        mutableStateOf(cachedGallerySnap?.second ?: false)
+    }
+    var galleryFiles by remember(bgRevision) {
+        mutableStateOf(cachedGallerySnap?.first ?: emptyList())
+    }
+    var themeThumbnails by remember {
+        mutableStateOf(ThemeBitmapLoader.getCachedAssetThumbMap(260))
+    }
+    var galleryThumbnails by remember(bgRevision) {
+        val initialMap: Map<String, ImageBitmap> = cachedGallerySnap?.first
+            ?.mapNotNull { file ->
+                ThemeBitmapLoader.getCachedFileThumbImageBitmap(file, 260)?.let { bmp -> file.name to bmp }
+            }
+            ?.toMap()
+            ?: emptyMap()
+        mutableStateOf(initialMap)
+    }
     var showUrlImportDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        val loaded = withContext(Dispatchers.Default) {
-            ThemePackCatalog.packs.mapNotNull { pack ->
-                val asset = pack.assetPath ?: return@mapNotNull null
-                val bmp = ThemeBitmapLoader.loadAssetThumbnail(context, asset, 260)?.asImageBitmap()
-                    ?: return@mapNotNull null
-                pack.id to bmp
-            }.toMap()
+        val totalAssetPacks = ThemePackCatalog.packs.count { it.assetPath != null }
+        if (themeThumbnails.size < totalAssetPacks) {
+            val loaded = withContext(Dispatchers.Default) {
+                ThemePackCatalog.packs.mapNotNull { pack ->
+                    val asset = pack.assetPath ?: return@mapNotNull null
+                    val bmp = ThemeBitmapLoader.loadAssetThumbImageBitmap(context, asset, 260)
+                        ?: return@mapNotNull null
+                    pack.id to bmp
+                }.toMap()
+            }
+            themeThumbnails = loaded
         }
-        themeThumbnails = loaded
     }
 
     LaunchedEffect(bgRevision) {
-        val (files, hasLegacyWallpaper) = withContext(Dispatchers.IO) {
-            storage.listGalleryImages() to storage.hasCustomWallpaper()
-        }
-        val thumbs = withContext(Dispatchers.Default) {
-            files.mapNotNull { file ->
-                ThemeBitmapLoader.loadFileThumbnail(file, 260)?.asImageBitmap()?.let { file.name to it }
-            }.toMap()
+        val (files, hasLegacyWallpaper) = cachedGallerySnap ?: withContext(Dispatchers.IO) {
+            val pair = storage.listGalleryImages() to storage.hasCustomWallpaper()
+            ThemeBitmapLoader.updateCachedGallerySnapshot(bgRevision, pair.first, pair.second)
+            pair
         }
         galleryFiles = files
         hasCustomWallpaper = hasLegacyWallpaper
-        galleryThumbnails = thumbs
+        if (galleryThumbnails.size < files.size) {
+            val thumbs = withContext(Dispatchers.Default) {
+                files.mapNotNull { file ->
+                    ThemeBitmapLoader.loadFileThumbImageBitmap(file, 260)?.let { file.name to it }
+                }.toMap()
+            }
+            galleryThumbnails = thumbs
+        }
     }
 
     val themeLabels = remember { listOf("跟随系统", "浅色", "深色") }

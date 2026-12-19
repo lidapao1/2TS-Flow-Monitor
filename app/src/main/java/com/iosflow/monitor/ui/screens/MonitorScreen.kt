@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
@@ -32,6 +31,7 @@ import androidx.compose.material.icons.rounded.CenterFocusWeak
 import androidx.compose.material.icons.rounded.Dock
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Speed
@@ -56,8 +56,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -69,6 +67,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.iosflow.monitor.data.FlowCalculator
 import com.iosflow.monitor.data.FlowStorage
+import com.iosflow.monitor.data.OverlayTemplateEngine
 import com.iosflow.monitor.model.Carrier
 import com.iosflow.monitor.model.CarrierAccount
 import com.iosflow.monitor.model.FlowDiff
@@ -111,17 +110,37 @@ fun MonitorScreen(
     onUpdateSettings: ((MonitorSettings) -> MonitorSettings) -> Unit,
     onResetOverlayPosition: () -> Unit,
     onOpenOverlayStudio: () -> Unit = {},
-    onOpenAlertSettings: () -> Unit = {},
-    onOpenAdvancedSettings: () -> Unit = {},
-    onOpenThemeSettings: () -> Unit = {}
+    onOpenAlertSettings: () -> Unit = {}
 ) {
     val colors = LocalLiquidColors.current
     val topInset = rememberAdaptiveTopInset()
     val navBottom = rememberAdaptiveNavInset()
     val context = LocalContext.current
     val bgRevision by remember(context) { FlowStorage.getInstance(context).themeBgRevision }.collectAsStateWithLifecycle()
-    var previewBgBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
-    var previewStickerBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    val hasMascotSlot = ThemeBitmapLoader.hasActiveMascotSlot(settings)
+    var previewBgBitmap by remember(
+        settings.overlayBgImageEnabled,
+        settings.themePackId,
+        settings.activeBgSource,
+        bgRevision
+    ) {
+        mutableStateOf(
+            if (settings.overlayBgImageEnabled) {
+                ThemeBitmapLoader.getCachedBackgroundImageBitmap(settings, bgRevision, 360)
+            } else null
+        )
+    }
+    var previewStickerBitmap by remember(
+        settings.mascotStickerEnabled,
+        settings.customStickerUsed,
+        settings.themePackId,
+        settings.activeBgSource,
+        bgRevision
+    ) {
+        mutableStateOf(
+            ThemeBitmapLoader.getCachedStickerImageBitmap(settings, bgRevision, 128)
+        )
+    }
 
     LaunchedEffect(
         settings.overlayBgImageEnabled,
@@ -131,15 +150,17 @@ fun MonitorScreen(
         settings.activeBgSource,
         bgRevision
     ) {
-        withContext(Dispatchers.Default) {
-            val bg = if (settings.overlayBgImageEnabled) {
-                ThemeBitmapLoader.loadActiveBackgroundBitmap(context, settings, 360)?.asImageBitmap()
-            } else null
-            val sticker = if (settings.mascotStickerEnabled) {
-                ThemeBitmapLoader.loadActiveStickerBitmap(context, settings, 128)?.asImageBitmap()
-            } else null
-            previewBgBitmap = bg
-            previewStickerBitmap = sticker
+        val needBg = settings.overlayBgImageEnabled && previewBgBitmap == null
+        val needSticker = settings.mascotStickerEnabled && previewStickerBitmap == null
+        if (needBg || needSticker) {
+            withContext(Dispatchers.Default) {
+                if (needBg) {
+                    previewBgBitmap = ThemeBitmapLoader.loadActiveBackgroundImageBitmap(context, settings, 360)
+                }
+                if (needSticker) {
+                    previewStickerBitmap = ThemeBitmapLoader.loadActiveStickerImageBitmap(context, settings, 128)
+                }
+            }
         }
     }
 
@@ -160,8 +181,15 @@ fun MonitorScreen(
         }
     }
 
-    val wallpaperBrush = remember(colors.isDark) {
-        if (colors.isDark) {
+    val isTransparentCustomHud = settings.customOverlayTextEnabled && run {
+        val parsedArgb = OverlayTemplateEngine.parseHexColorArgb(
+            settings.overlayBgColorHex,
+            0xEB101216.toInt()
+        ) ?: 0xEB101216.toInt()
+        ((parsedArgb ushr 24) and 0xFF) < 0x55
+    }
+    val wallpaperBrush = remember(colors.isDark, isTransparentCustomHud) {
+        if (colors.isDark || isTransparentCustomHud) {
             Brush.linearGradient(
                 colors = listOf(
                     Color(0xFF0E1B36),
@@ -181,15 +209,18 @@ fun MonitorScreen(
     }
 
     LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(top = topInset),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottom + 118.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = topInset + 14.dp,
+            bottom = navBottom + 96.dp
+        ),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
             Text(
-                text = "悬浮窗",
+                text = "监控",
                 color = colors.textPrimary,
                 fontSize = 34.sp,
                 fontWeight = FontWeight.Bold,
@@ -297,15 +328,24 @@ fun MonitorScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     val activePreviewSticker = previewStickerBitmap
-                                    if (settings.mascotStickerEnabled && activePreviewSticker != null) {
-                                        Image(
-                                            bitmap = activePreviewSticker,
-                                            contentDescription = null,
-                                            contentScale = if (settings.customStickerUsed) ContentScale.Fit else ContentScale.Crop,
-                                            modifier = Modifier
-                                                .size(24.dp)
-                                                .clip(RoundedCornerShape(7.dp))
-                                        )
+                                    if (settings.mascotStickerEnabled && (activePreviewSticker != null || hasMascotSlot)) {
+                                        if (activePreviewSticker != null) {
+                                            Image(
+                                                bitmap = activePreviewSticker,
+                                                contentDescription = null,
+                                                contentScale = if (settings.customStickerUsed) ContentScale.Fit else ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .size(24.dp)
+                                                    .clip(RoundedCornerShape(7.dp))
+                                            )
+                                        } else {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(24.dp)
+                                                    .clip(RoundedCornerShape(7.dp))
+                                                    .background(Color.White.copy(alpha = 0.08f))
+                                            )
+                                        }
                                         Spacer(modifier = Modifier.width(8.dp))
                                     }
                                     Column(horizontalAlignment = Alignment.Start) {
@@ -526,19 +566,18 @@ fun MonitorScreen(
             }
         }
 
-        // Overlay permission warning if not granted
-        if (!hasOverlayPermission) {
+        // Overlay permission warning if required by current display mode and not granted
+        if (!hasOverlayPermission && settings.requiresOverlayPermission) {
             item {
                 LiquidGlassCard(cornerRadius = 20.dp) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
@@ -556,46 +595,65 @@ fun MonitorScreen(
                                 )
                             }
                             Spacer(modifier = Modifier.width(12.dp))
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "缺少悬浮窗权限",
+                                    text = "桌面悬浮窗需要上层显示权限",
                                     color = colors.textPrimary,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "需要「显示在其他应用上层」权限才能弹出悬浮窗",
+                                    text = "可授权开启桌面悬浮窗，或直接切换为免权限「仅状态栏通知」模式",
                                     color = colors.textSecondary,
                                     fontSize = 12.sp
                                 )
                             }
                         }
-                        Spacer(modifier = Modifier.width(10.dp))
-                        LiquidPillButton(
-                            text = "去授权",
-                            tint = AppleOrange,
-                            filled = true,
-                            onClick = onRequestOverlayPermission
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End)
+                        ) {
+                            LiquidPillButton(
+                                text = "仅用状态栏",
+                                tint = AppleBlue,
+                                filled = false,
+                                onClick = {
+                                    onUpdateSettings {
+                                        it.copy(monitorDisplayMode = MonitorSettings.DISPLAY_STATUS_NOTIFICATION_ONLY)
+                                    }
+                                }
+                            )
+                            LiquidPillButton(
+                                text = "去授权悬浮",
+                                tint = AppleOrange,
+                                filled = true,
+                                onClick = onRequestOverlayPermission
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Card 1: 核心控制与轮询
+        // Card 1: 核心控制、展示渠道与状态栏指标
         item {
             IosGroupedSection(
-                title = "核心控制与轮询",
-                footer = "防误触穿透开启后，悬浮窗将忽略触摸事件以防遮挡游戏或视频操作；可在通知栏或本页关闭。"
+                title = "核心控制与展示位置",
+                footer = "支持桌面悬浮窗、顶部状态栏实时数值图标与通知中心四宫格流量仪表盘自由组合；「仅状态栏通知」免悬浮权限且零遮挡。若 OPPO/一加/小米状态栏仅显示彩色应用图标，可在系统「通知与状态栏 → 状态栏图标」开启黑白/经典图标样式。"
             ) {
+                val displayModeSummary = when (settings.monitorDisplayMode) {
+                    MonitorSettings.DISPLAY_STATUS_NOTIFICATION_ONLY -> "仅状态栏与通知中心（免悬浮权限 · 零遮挡）"
+                    MonitorSettings.DISPLAY_OVERLAY_ONLY -> "仅桌面悬浮窗（隐藏状态栏图标）"
+                    else -> "桌面悬浮窗 + 状态栏与通知中心"
+                }
                 IosRow(
                     icon = Icons.Rounded.PictureInPictureAlt,
                     iconTint = AppleBlue,
-                    title = "桌面悬浮窗",
+                    title = "实时流量监控",
                     subtitle = when {
-                        !hasOverlayPermission -> "需先授予悬浮窗权限"
-                        isOverlayRunning -> "运行中 · 在桌面与其它应用顶部实时展示跳值"
-                        else -> "已关闭 · 开启后在桌面实时悬浮展示跳点与免流"
+                        !hasOverlayPermission && settings.requiresOverlayPermission -> "需先授予悬浮窗权限，或切换下方「仅状态栏通知」"
+                        isOverlayRunning -> "运行中 · $displayModeSummary"
+                        else -> "已关闭 · $displayModeSummary"
                     },
                     trailingContent = {
                         IosSwitch(
@@ -604,6 +662,99 @@ fun MonitorScreen(
                         )
                     }
                 )
+                IosRowDivider()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "监控展示位置",
+                        color = colors.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    IosSegmentedControl(
+                        items = listOf("悬浮+状态栏", "仅状态栏通知", "仅悬浮窗"),
+                        selectedIndex = settings.monitorDisplayMode.coerceIn(0, 2),
+                        onSelect = { idx ->
+                            onUpdateSettings { it.copy(monitorDisplayMode = idx) }
+                        }
+                    )
+                }
+                AnimatedVisibility(visible = settings.monitorDisplayMode != MonitorSettings.DISPLAY_OVERLAY_ONLY) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        IosRowDivider()
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val iconModeLabels = listOf("实时网速", "本次跳点", "通用余量", "本次免流", "水滴图标")
+                            val curIconIdx = settings.statusBarIconMode.coerceIn(0, 4)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "状态栏实时图标",
+                                    color = colors.textPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = iconModeLabels[curIconIdx],
+                                    color = AppleBlue,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                listOf("网速", "跳点", "余量", "免流", "图标").forEachIndexed { idx, label ->
+                                    QuickSelectChip(
+                                        text = label,
+                                        selected = curIconIdx == idx,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            onUpdateSettings { it.copy(statusBarIconMode = idx) }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        IosRowDivider()
+                        IosRow(
+                            icon = Icons.Rounded.NotificationsActive,
+                            iconTint = AppleGreen,
+                            title = "通知中心流量仪表盘",
+                            subtitle = if (settings.customNotificationEnabled) {
+                                "当前已开启自定义通知文案模板（关闭后恢复四宫格仪表盘）"
+                            } else {
+                                "下拉通知中心直接展示余量/跳点/免流/网速四宫格与快捷操作"
+                            },
+                            trailingContent = {
+                                IosSwitch(
+                                    checked = settings.richNotificationCardEnabled && !settings.customNotificationEnabled,
+                                    onCheckedChange = { checked ->
+                                        onUpdateSettings {
+                                            if (checked) {
+                                                it.copy(richNotificationCardEnabled = true, customNotificationEnabled = false)
+                                            } else {
+                                                it.copy(richNotificationCardEnabled = false)
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                        )
+                    }
+                }
                 IosRowDivider()
                 Column(
                     modifier = Modifier
@@ -698,36 +849,40 @@ fun MonitorScreen(
                         )
                     }
                 }
-                IosRowDivider()
-                IosRow(
-                    icon = Icons.Rounded.TouchApp,
-                    iconTint = AppleOrange,
-                    title = "防误触穿透模式",
-                    subtitle = "触摸直接穿透到底层应用",
-                    trailingContent = {
-                        IosSwitch(
-                            checked = settings.touchThrough,
-                            onCheckedChange = { checked ->
-                                onUpdateSettings { it.copy(touchThrough = checked) }
+                AnimatedVisibility(visible = settings.monitorDisplayMode != MonitorSettings.DISPLAY_STATUS_NOTIFICATION_ONLY) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        IosRowDivider()
+                        IosRow(
+                            icon = Icons.Rounded.TouchApp,
+                            iconTint = AppleOrange,
+                            title = "防误触穿透模式",
+                            subtitle = "触摸直接穿透到底层应用",
+                            trailingContent = {
+                                IosSwitch(
+                                    checked = settings.touchThrough,
+                                    onCheckedChange = { checked ->
+                                        onUpdateSettings { it.copy(touchThrough = checked) }
+                                    }
+                                )
+                            }
+                        )
+                        IosRowDivider()
+                        IosRow(
+                            icon = Icons.Rounded.VisibilityOff,
+                            iconTint = AppleIndigo,
+                            title = "应用内自动避让隐藏",
+                            subtitle = "打开 2TS 主界面时自动隐藏桌面悬浮窗（告警弹窗不受影响）",
+                            trailingContent = {
+                                IosSwitch(
+                                    checked = settings.hideOverlayInApp,
+                                    onCheckedChange = { checked ->
+                                        onUpdateSettings { it.copy(hideOverlayInApp = checked) }
+                                    }
+                                )
                             }
                         )
                     }
-                )
-                IosRowDivider()
-                IosRow(
-                    icon = Icons.Rounded.VisibilityOff,
-                    iconTint = AppleIndigo,
-                    title = "应用内自动避让隐藏",
-                    subtitle = "打开 2TS 主界面时自动隐藏桌面悬浮窗（告警弹窗不受影响）",
-                    trailingContent = {
-                        IosSwitch(
-                            checked = settings.hideOverlayInApp,
-                            onCheckedChange = { checked ->
-                                onUpdateSettings { it.copy(hideOverlayInApp = checked) }
-                            }
-                        )
-                    }
-                )
+                }
             }
         }
 
@@ -748,7 +903,7 @@ fun MonitorScreen(
                 footer = if (showDisplayDetails) {
                     "样式、透明度、吸附与息屏策略修改后实时生效。"
                 } else {
-                    "已收纳 9 项显示与息屏省电微调，保持悬浮窗页简洁顺滑。"
+                    "已收纳 9 项悬浮窗与息屏省电微调，保持监控页简洁顺滑。"
                 }
             ) {
                 IosRow(

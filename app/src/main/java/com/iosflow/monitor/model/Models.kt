@@ -240,8 +240,30 @@ data class MonitorSettings(
     val overlayBgImageEnabled: Boolean = false,
     val overlayBgImageAlphaPermille: Int = 380,
     val mascotStickerEnabled: Boolean = false,
-    val customStickerUsed: Boolean = false
-)
+    val customStickerUsed: Boolean = false,
+    val monitorDisplayMode: Int = DISPLAY_BOTH,
+    val statusBarIconMode: Int = STATUS_ICON_SPEED,
+    val richNotificationCardEnabled: Boolean = true,
+    val dailyUsageLimitMb: Double = 0.0
+) {
+    val requiresOverlayPermission: Boolean
+        get() = monitorDisplayMode != DISPLAY_STATUS_NOTIFICATION_ONLY
+
+    val showsDesktopOverlay: Boolean
+        get() = monitorDisplayMode != DISPLAY_STATUS_NOTIFICATION_ONLY
+
+    companion object {
+        const val DISPLAY_BOTH = 0
+        const val DISPLAY_STATUS_NOTIFICATION_ONLY = 1
+        const val DISPLAY_OVERLAY_ONLY = 2
+
+        const val STATUS_ICON_SPEED = 0
+        const val STATUS_ICON_JUMP = 1
+        const val STATUS_ICON_REMAIN = 2
+        const val STATUS_ICON_FREE = 3
+        const val STATUS_ICON_WATERDROP = 4
+    }
+}
 
 data class CachedLogEntry(
     val timestampMillis: Long,

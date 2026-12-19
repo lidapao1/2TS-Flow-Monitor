@@ -1,4 +1,4 @@
-﻿package com.iosflow.monitor.ui.screens
+package com.iosflow.monitor.ui.screens
 
 import android.content.Intent
 import android.provider.Settings
@@ -57,8 +57,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -77,9 +75,11 @@ import com.iosflow.monitor.service.RootController
 import com.iosflow.monitor.ui.components.IosAlertDialog
 import com.iosflow.monitor.ui.components.IosGroupedSection
 import com.iosflow.monitor.ui.components.IosSegmentedControl
+import com.iosflow.monitor.ui.components.LiquidBottomProgressiveScrim
 import com.iosflow.monitor.ui.components.LiquidGlassCard
-import com.iosflow.monitor.ui.theme.ConfigureEdgeToEdgeDialogWindow
-import com.iosflow.monitor.ui.theme.LiquidBackground
+import com.iosflow.monitor.ui.components.LiquidRealGlassBox
+import com.iosflow.monitor.ui.components.LiquidSubPageGlassHeader
+import com.iosflow.monitor.ui.theme.FullScreenSubPageHost
 import com.iosflow.monitor.ui.theme.LocalLiquidColors
 import com.iosflow.monitor.ui.theme.rememberAdaptiveNavInset
 import com.iosflow.monitor.ui.theme.rememberAdaptiveTopInset
@@ -504,9 +504,6 @@ fun SpeedTestSheet(
         }
     }
 
-    val barBg = colors.glassSurfaceStrong.copy(
-        alpha = colors.glassSurfaceStrong.alpha.coerceAtLeast(0.88f)
-    )
     val activeColor = when (stage) {
         SpeedStage.PING -> iosOrange
         SpeedStage.DOWNLOAD -> iosBlue
@@ -516,111 +513,65 @@ fun SpeedTestSheet(
         else -> iosBlue
     }
 
-    Dialog(
-        onDismissRequest = {
+    val topInset = rememberAdaptiveTopInset()
+    val navBottom = rememberAdaptiveNavInset()
+
+    FullScreenSubPageHost(
+        onDismiss = {
             cancelRunningTest()
             cancelInspectCalls()
             onDismiss()
         },
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
-    ) {
-        ConfigureEdgeToEdgeDialogWindow(allowImeResize = false)
-        val topInset = rememberAdaptiveTopInset()
-        val navBottom = rememberAdaptiveNavInset()
-        LiquidBackground(modifier = Modifier.fillMaxSize()) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(barBg)
-                        .padding(top = topInset)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(52.dp)
-                            .padding(horizontal = 16.dp)
-                    ) {
-                        Text(
-                            text = "关闭",
-                            color = iosBlue,
-                            fontSize = 16.sp,
-                            modifier = Modifier
-                                .align(Alignment.CenterStart)
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable {
-                                    cancelRunningTest()
-                                    cancelInspectCalls()
-                                    onDismiss()
-                                }
-                                .padding(vertical = 6.dp, horizontal = 2.dp)
-                        )
-
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .padding(horizontal = 72.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(
-                                text = "测速与网络检测",
-                                color = colors.textPrimary,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${SPEED_NODES[selectedNodeIdx].label} · ${liveNetEnv.shortBadge}",
-                                color = colors.textSecondary,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        Text(
-                            text = if (activeSheetTab == 1) {
-                                if (ipInspect.isLoading) "检测中" else "刷新IP"
+        overlayHeader = {
+            LiquidSubPageGlassHeader(
+                title = "测速与网络检测",
+                subtitle = "${SPEED_NODES[selectedNodeIdx].label} · ${liveNetEnv.shortBadge}",
+                backText = "关闭",
+                onBack = {
+                    cancelRunningTest()
+                    cancelInspectCalls()
+                    onDismiss()
+                },
+                modifier = Modifier.align(Alignment.TopCenter),
+                trailingContent = {
+                    val actionLabel = if (activeSheetTab == 1) {
+                        if (ipInspect.isLoading) "检测中" else "刷新IP"
+                    } else {
+                        if (isRunning) "停止" else "重测"
+                    }
+                    val actionColor = if (activeSheetTab == 0 && isRunning) iosRed else iosBlue
+                    LiquidRealGlassBox(
+                        shape = CircleShape,
+                        blurRadius = 18.dp,
+                        tintColor = if (colors.isDark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.56f),
+                        modifier = Modifier.clickable {
+                            if (activeSheetTab == 1) {
+                                if (!ipInspect.isLoading) refreshIpInspection()
+                            } else if (isRunning) {
+                                cancelRunningTest()
+                                stage = SpeedStage.STOPPED
                             } else {
-                                if (isRunning) "停止" else "重测"
-                            },
-                            color = if (activeSheetTab == 0 && isRunning) iosRed else iosBlue,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier
-                                .align(Alignment.CenterEnd)
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable {
-                                    if (activeSheetTab == 1) {
-                                        if (!ipInspect.isLoading) refreshIpInspection()
-                                    } else if (isRunning) {
-                                        cancelRunningTest()
-                                        stage = SpeedStage.STOPPED
-                                    } else {
-                                        requestStartTest()
-                                    }
-                                }
-                                .padding(vertical = 6.dp, horizontal = 2.dp)
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
+                                requestStartTest()
+                            }
+                        }
                     ) {
-                        IosSegmentedControl(
-                            items = remember { listOf("测速与验跳", "出口IP与分流") },
-                            selectedIndex = activeSheetTab,
-                            onSelect = { activeSheetTab = it }
+                        Text(
+                            text = actionLabel,
+                            color = actionColor,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
                     }
-
+                },
+                bottomExtraContent = {
+                    IosSegmentedControl(
+                        items = remember { listOf("测速与验跳", "出口IP与分流") },
+                        selectedIndex = activeSheetTab,
+                        onSelect = { activeSheetTab = it }
+                    )
                     if (isRunning) {
+                        Spacer(modifier = Modifier.height(6.dp))
                         LinearProgressIndicator(
                             progress = { progress.coerceIn(0f, 1f) },
                             modifier = Modifier
@@ -629,28 +580,89 @@ fun SpeedTestSheet(
                             color = activeColor,
                             trackColor = Color.Transparent
                         )
-                    } else {
-                        HorizontalDivider(thickness = 0.5.dp, color = colors.dividerColor)
                     }
                 }
+            )
 
-                Column(
+            if (activeSheetTab == 0) {
+                Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.BottomCenter
                 ) {
-                    val isUnspoofedDirectCellular = liveNetEnv.isDirectCellularWarning && !spoofModeEnabled
+                    LiquidBottomProgressiveScrim(
+                        height = navBottom + 76.dp,
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                    )
+                    Row(
+                        modifier = Modifier
+                            .padding(
+                                start = 20.dp,
+                                end = 20.dp,
+                                top = 8.dp,
+                                bottom = navBottom + 14.dp
+                            )
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .clip(CircleShape)
+                            .background(if (isRunning) iosRed else iosBlue)
+                            .clickable {
+                                if (isRunning) {
+                                    cancelRunningTest()
+                                    stage = SpeedStage.STOPPED
+                                } else {
+                                    requestStartTest()
+                                }
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isRunning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isRunning) "停止测速" else "开始测速",
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = topInset + 108.dp,
+                    bottom = if (activeSheetTab == 0) navBottom + 86.dp else navBottom + 24.dp
+                ),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+                    val hasDetectedSplitProxy = !ipInspect.isLoading &&
+                        ipInspect.domestic.ip.isNotBlank() &&
+                        ipInspect.overseas.ip.isNotBlank() &&
+                        ipInspect.domestic.ip != ipInspect.overseas.ip
+                    val isUnspoofedDirectCellular = liveNetEnv.isDirectCellularWarning && !spoofModeEnabled && !hasDetectedSplitProxy
                     val guardColor = when {
                         liveNetEnv.hasWifi || isUnspoofedDirectCellular -> iosOrange
-                        liveNetEnv.hasVpn && liveNetEnv.hasCellular -> iosBlue
+                        (liveNetEnv.hasVpn || hasDetectedSplitProxy) && liveNetEnv.hasCellular -> iosBlue
                         else -> iosGreen
                     }
                     val guardText = when {
                         liveNetEnv.hasWifi ->
                             "⚠️ 当前处于 Wi-Fi 环境，测速不经过流量卡计费；实测免流防跳点请先切换蜂窝数据"
+                        hasDetectedSplitProxy && !liveNetEnv.hasVpn && !spoofModeEnabled ->
+                            "已检测到透明分流代理（国内直连 / 国际走代理）；测国内免流请确认规则已覆盖目标节点或开启「HTTP免流混淆头」"
                         isUnspoofedDirectCellular ->
                             "⚠️ 当前为蜂窝直连（无VPN且未开混淆头），直接测速将消耗通用流量；测免流请先开启代理或切换「HTTP免流混淆头」"
                         else ->
@@ -682,7 +694,6 @@ fun SpeedTestSheet(
                             switchIpNotice = displayedSwitchIpNotice,
                             onToggleMaskIp = { maskIpEnabled = !maskIpEnabled },
                             onSwitchIp = { handleSwitchIp() },
-                            onRefresh = { refreshIpInspection() },
                             onCopyEndpoint = { label, info ->
                                 if (info.ip.isNotBlank()) {
                                     val ipOut = if (maskIpEnabled) FlowCalculator.maskIpForShare(info.ip) else info.ip
@@ -1064,62 +1075,6 @@ fun SpeedTestSheet(
                         }
                     }
                 }
-
-                if (activeSheetTab == 0) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(barBg)
-                    ) {
-                        HorizontalDivider(thickness = 0.5.dp, color = colors.dividerColor)
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(
-                                    start = 16.dp,
-                                    end = 16.dp,
-                                    top = 10.dp,
-                                    bottom = navBottom + 16.dp
-                                )
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(50.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(if (isRunning) iosRed else iosBlue)
-                                    .clickable {
-                                        if (isRunning) {
-                                            cancelRunningTest()
-                                            stage = SpeedStage.STOPPED
-                                        } else {
-                                            requestStartTest()
-                                        }
-                                    },
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                Icon(
-                                    imageVector = if (isRunning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = if (isRunning) "停止测速" else "开始测速",
-                                    color = Color.White,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    Spacer(modifier = Modifier.height(navBottom))
-                }
-            }
-        }
 
         if (showMeteredConfirmDialog) {
             val quota = QUOTA_PRESETS[selectedQuotaIdx]

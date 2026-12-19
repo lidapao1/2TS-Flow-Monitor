@@ -252,7 +252,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshPermissions()
         if (storage.isOverlayRunning.value) return true
         if (storage.isOverlayDesired() &&
-            _hasOverlayPermission.value &&
+            FloatWindowService.canRunMonitor(appContext, storage.settings.value) &&
             storage.activeAccount != null
         ) {
             return runCatching { FloatWindowService.start(appContext) }.isSuccess
@@ -595,7 +595,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             FloatWindowService.stop(appContext)
             return
         }
-        if (!_hasOverlayPermission.value) {
+        if (!FloatWindowService.canRunMonitor(appContext, storage.settings.value)) {
             onNeedPermission()
             return
         }
@@ -752,34 +752,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _toastMessage.value = "已添加到我的图库：$name"
             }.onFailure { err ->
                 _toastMessage.value = RedactedLogFormatter.redact("导入失败：${err.message ?: "网络异常"}")
-            }
-        }
-    }
-
-    fun runManualDailySignIn() {
-        val target = storage.activeAccount?.takeIf { it.carrier == Carrier.UNICOM }
-            ?: storage.accounts.value.firstOrNull { it.carrier == Carrier.UNICOM }
-        if (target == null) {
-            _toastMessage.value = "请先添加一个中国联通账号后再执行签到"
-            return
-        }
-        viewModelScope.launch {
-            _toastMessage.value = "正在执行联通每日签到…"
-            val label = target.name.ifBlank { target.carrier.shortName }
-            UnicomClient.performDailySignIn(target).onSuccess { (msg, creds) ->
-                val (newCookie, newToken) = creds
-                if (!newCookie.isNullOrBlank() || !newToken.isNullOrBlank()) {
-                    storage.updateAccountCookieSilently(target.id, newCookie.orEmpty(), newToken)
-                }
-                val todayKey = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
-                    .format(java.util.Date())
-                storage.markSignedInOnDate(target.id, todayKey)
-                storage.appendRequestCacheLog("联通签到", label, msg)
-                _toastMessage.value = msg
-            }.onFailure { err ->
-                val msg = RedactedLogFormatter.redact(err.message ?: "联通签到失败")
-                storage.appendErrorCacheLog("联通签到", label, msg)
-                _toastMessage.value = msg
             }
         }
     }

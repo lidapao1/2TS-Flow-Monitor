@@ -47,10 +47,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
@@ -152,30 +152,72 @@ fun CustomOverlayComposePreview(
     val pad = OverlayTemplateEngine.parsePaddingDpCsv(settings.overlayPaddingCsv)
     val fontSizeSp = settings.overlayTextSizeSp.coerceIn(8, 30)
     val lineMult = (settings.overlayLineSpacingPermille / 1000f).coerceIn(0.70f, 1.60f)
-    val isTransparentBg = ((bgArgb ushr 24) and 0xFF) == 0
+    val bgAlpha = (bgArgb ushr 24) and 0xFF
+    val isTransparentBg = bgAlpha == 0
+    val needsContrastShadow = bgAlpha < 0x55
+    val lineTextStyle = remember(needsContrastShadow) {
+        if (needsContrastShadow) {
+            TextStyle(
+                fontFeatureSettings = "tnum",
+                shadow = Shadow(
+                    color = Color(0xD9000000),
+                    offset = Offset(0f, 2f),
+                    blurRadius = 6f
+                )
+            )
+        } else {
+            TextStyle(fontFeatureSettings = "tnum")
+        }
+    }
     val hasBorder = settings.overlayBorderEnabled && !isTransparentBg
     val context = LocalContext.current
     val bgRevision by remember(context) { FlowStorage.getInstance(context).themeBgRevision }.collectAsStateWithLifecycle()
-    var overlayBgBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
-    var stickerBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
-
-    LaunchedEffect(
+    val hasMascotSlot = ThemeBitmapLoader.hasActiveMascotSlot(settings)
+    var overlayBgBitmap by remember(
         settings.overlayBgImageEnabled,
+        isTransparentBg,
+        settings.themePackId,
+        settings.activeBgSource,
+        bgRevision
+    ) {
+        mutableStateOf(
+            if (settings.overlayBgImageEnabled && !isTransparentBg) {
+                ThemeBitmapLoader.getCachedBackgroundImageBitmap(settings, bgRevision, 360)
+            } else null
+        )
+    }
+    var stickerBitmap by remember(
         settings.mascotStickerEnabled,
         settings.customStickerUsed,
         settings.themePackId,
         settings.activeBgSource,
         bgRevision
     ) {
-        withContext(Dispatchers.Default) {
-            val bg = if (settings.overlayBgImageEnabled && !isTransparentBg) {
-                ThemeBitmapLoader.loadActiveBackgroundBitmap(context, settings, 360)?.asImageBitmap()
-            } else null
-            val sticker = if (settings.mascotStickerEnabled) {
-                ThemeBitmapLoader.loadActiveStickerBitmap(context, settings, 128)?.asImageBitmap()
-            } else null
-            overlayBgBitmap = bg
-            stickerBitmap = sticker
+        mutableStateOf(
+            ThemeBitmapLoader.getCachedStickerImageBitmap(settings, bgRevision, 128)
+        )
+    }
+
+    LaunchedEffect(
+        settings.overlayBgImageEnabled,
+        isTransparentBg,
+        settings.mascotStickerEnabled,
+        settings.customStickerUsed,
+        settings.themePackId,
+        settings.activeBgSource,
+        bgRevision
+    ) {
+        val needBg = settings.overlayBgImageEnabled && !isTransparentBg && overlayBgBitmap == null
+        val needSticker = settings.mascotStickerEnabled && stickerBitmap == null
+        if (needBg || needSticker) {
+            withContext(Dispatchers.Default) {
+                if (needBg) {
+                    overlayBgBitmap = ThemeBitmapLoader.loadActiveBackgroundImageBitmap(context, settings, 360)
+                }
+                if (needSticker) {
+                    stickerBitmap = ThemeBitmapLoader.loadActiveStickerImageBitmap(context, settings, 128)
+                }
+            }
         }
     }
 
@@ -223,15 +265,24 @@ fun CustomOverlayComposePreview(
             verticalAlignment = Alignment.CenterVertically
         ) {
             val activeSticker = stickerBitmap
-            if (settings.mascotStickerEnabled && activeSticker != null) {
-                Image(
-                    bitmap = activeSticker,
-                    contentDescription = null,
-                    contentScale = if (settings.customStickerUsed) ContentScale.Fit else ContentScale.Crop,
-                    modifier = Modifier
-                        .size(24.dp)
-                        .clip(RoundedCornerShape(7.dp))
-                )
+            if (settings.mascotStickerEnabled && (activeSticker != null || hasMascotSlot)) {
+                if (activeSticker != null) {
+                    Image(
+                        bitmap = activeSticker,
+                        contentDescription = null,
+                        contentScale = if (settings.customStickerUsed) ContentScale.Fit else ContentScale.Crop,
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(Color.White.copy(alpha = 0.08f))
+                    )
+                }
                 Spacer(modifier = Modifier.width(8.dp))
             }
             Column(
@@ -261,7 +312,7 @@ fun CustomOverlayComposePreview(
                                 color = defaultFg,
                                 fontSize = fontSizeSp.sp,
                                 lineHeight = (fontSizeSp * lineMult * 1.18f).sp,
-                                style = TextStyle(fontFeatureSettings = "tnum")
+                                style = lineTextStyle
                             )
                         } else {
                             Row(
@@ -280,7 +331,7 @@ fun CustomOverlayComposePreview(
                                         color = defaultFg,
                                         fontSize = fontSizeSp.sp,
                                         lineHeight = (fontSizeSp * lineMult * 1.18f).sp,
-                                        style = TextStyle(fontFeatureSettings = "tnum"),
+                                        style = lineTextStyle,
                                         modifier = colModifier
                                     )
                                 }
@@ -571,12 +622,17 @@ fun OverlayTemplateStudioSheet(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // Live Preview Stage
+                    // Live Preview Stage (uses twilight desktop backdrop when transparent/low-alpha HUD is active)
+                    val studioPreviewBgArgb = OverlayTemplateEngine.parseHexColorArgb(
+                        settings.overlayBgColorHex,
+                        0xEB101216.toInt()
+                    ) ?: 0xEB101216.toInt()
+                    val isLowAlphaHud = ((studioPreviewBgArgb ushr 24) and 0xFF) < 0x55
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(16.dp))
-                            .background(if (colors.isDark) Color(0xFF1A233A) else Color(0xFFDAE7FF))
+                            .background(if (colors.isDark || isLowAlphaHud) Color(0xFF1A233A) else Color(0xFFDAE7FF))
                             .border(0.6.dp, colors.dividerColor, RoundedCornerShape(16.dp))
                             .padding(horizontal = 14.dp, vertical = 14.dp),
                         contentAlignment = Alignment.Center

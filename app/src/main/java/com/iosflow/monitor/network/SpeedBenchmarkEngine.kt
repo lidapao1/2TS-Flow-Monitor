@@ -140,6 +140,27 @@ object SpeedBenchmarkEngine {
         return maxUploadBytes > 0L && !spoofModeEnabled
     }
 
+    internal fun computeSteadyStateMbps(
+        startNs: Long,
+        endNs: Long,
+        finalBytes: Long,
+        warmupCaptured: Boolean,
+        warmupNs: Long,
+        warmupBytes: Long
+    ): Double {
+        if (finalBytes <= 0L) return 0.0
+        val safeFinalNs = endNs.coerceAtLeast(startNs + 100_000_000L)
+        val postWarmupNs = safeFinalNs - warmupNs
+        val postWarmupBytes = finalBytes - warmupBytes
+        return if (warmupCaptured && postWarmupNs >= 800_000_000L && postWarmupBytes > 0L) {
+            val postWarmupSec = postWarmupNs / 1_000_000_000.0
+            (postWarmupBytes * 8.0) / (postWarmupSec * 1_000_000.0)
+        } else {
+            val totalSec = ((safeFinalNs - startNs) / 1_000_000_000.0).coerceAtLeast(0.1)
+            (finalBytes * 8.0) / (totalSec * 1_000_000.0)
+        }
+    }
+
     suspend fun launchPingSamples(
         url: String,
         activeCalls: MutableList<Call>,
@@ -310,16 +331,15 @@ object SpeedBenchmarkEngine {
         watchdogJob.cancel()
         samplerJob.cancel()
 
-        val finalBytes = endBytes.get().coerceAtLeast(counter.get())
-        val finalNs = endNs.get().coerceAtLeast(startNs + 100_000_000L)
-        val postWarmupNs = finalNs - warmupNs.get()
-        val postWarmupBytes = finalBytes - warmupBytes.get()
-        if (warmupCaptured.get() && postWarmupNs >= 800_000_000L && postWarmupBytes > 0L) {
-            (postWarmupBytes * 8.0) / ((postWarmupNs / 1_000_000.0) * 1_000_000.0)
-        } else {
-            val totalSec = ((finalNs - startNs) / 1_000_000_000.0).coerceAtLeast(0.1)
-            (finalBytes * 8.0) / (totalSec * 1_000_000.0)
-        }
+        val finalBytes = if (endBytes.get() > 0L) endBytes.get() else counter.get()
+        computeSteadyStateMbps(
+            startNs = startNs,
+            endNs = endNs.get(),
+            finalBytes = finalBytes,
+            warmupCaptured = warmupCaptured.get(),
+            warmupNs = warmupNs.get(),
+            warmupBytes = warmupBytes.get()
+        )
     }
 
     suspend fun runUploadPhase(
@@ -441,15 +461,14 @@ object SpeedBenchmarkEngine {
         watchdogJob.cancel()
         samplerJob.cancel()
 
-        val finalBytes = endBytes.get().coerceAtLeast(upCounter.get())
-        val finalNs = endNs.get().coerceAtLeast(startNs + 100_000_000L)
-        val postWarmupNs = finalNs - warmupNs.get()
-        val postWarmupBytes = finalBytes - warmupBytes.get()
-        if (warmupCaptured.get() && postWarmupNs >= 800_000_000L && postWarmupBytes > 0L) {
-            (postWarmupBytes * 8.0) / ((postWarmupNs / 1_000_000.0) * 1_000_000.0)
-        } else {
-            val totalSec = ((finalNs - startNs) / 1_000_000_000.0).coerceAtLeast(0.1)
-            (finalBytes * 8.0) / (totalSec * 1_000_000.0)
-        }
+        val finalUploadBytes = if (endBytes.get() > 0L) endBytes.get() else upCounter.get()
+        computeSteadyStateMbps(
+            startNs = startNs,
+            endNs = endNs.get(),
+            finalBytes = finalUploadBytes,
+            warmupCaptured = warmupCaptured.get(),
+            warmupNs = warmupNs.get(),
+            warmupBytes = warmupBytes.get()
+        )
     }
 }

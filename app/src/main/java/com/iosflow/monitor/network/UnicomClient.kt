@@ -61,18 +61,18 @@ object UnicomClient : CarrierRepository {
             writeTimeout(5, TimeUnit.SECONDS)
         }
 
-    data class OnlineRecordEntry(
-        val flowType: String,
-        val webSite: String,
-        val urlType: String,
-        val startTime: String
+    data class OrderedProductItem(
+        val name: String,
+        val productId: String,
+        val categoryHint: String = "",
+        val statusText: String = "在用",
+        val dateHint: String = ""
     )
 
-    data class OnlineRecordReport(
-        val queryTime: String,
-        val totalCount: Int,
-        val warmTip: String,
-        val records: List<OnlineRecordEntry>,
+    data class OrderedProductsReport(
+        val networkSummary: String,
+        val hasSpeedLimit: Boolean,
+        val items: List<OrderedProductItem>,
         val updatedCookie: String? = null,
         val updatedToken: String? = null
     )
@@ -1570,12 +1570,13 @@ object UnicomClient : CarrierRepository {
                     if (arr.length() > 0) hasServiceList = true
                     for (i in 0 until arr.length()) {
                         val item = arr.optJSONObject(i) ?: continue
-                        val state = item.optString("servicestate", "")
+                        val state = item.optString("stateName", "")
+                            .ifBlank { item.optString("statusDesc", "") }
+                            .ifBlank { item.optString("servicestate", "") }
                             .ifBlank { item.optString("state", "") }
                             .trim()
-                        val inactive = (state.matches(Regex("^\\d+$")) && state != "1") ||
-                            state.contains("退订") || state.contains("失效") ||
-                            state.contains("取消") || state.contains("停用")
+                        val inactive = state.contains("退订") || state.contains("失效") ||
+                            state.contains("取消") || state.contains("停用") || state.contains("已退")
                         if (inactive) continue
 
                         val id = item.optString("productId", "")
@@ -1665,34 +1666,14 @@ object UnicomClient : CarrierRepository {
         }
     }
 
-    internal fun parseOnlineRecordJson(body: String): Result<OnlineRecordReport> =
-        UnicomExtrasClient.parseOnlineRecordJson(body)
+    internal fun parseOrderedProductsJson(
+        orderBody: String,
+        basic5gBody: String = ""
+    ): Result<OrderedProductsReport> =
+        UnicomExtrasClient.parseOrderedProductsJson(orderBody, basic5gBody)
 
-    suspend fun queryOnlineRecords(
-        account: CarrierAccount,
-        year: Int,
-        month: Int,
-        day: Int,
-        onCredentialsRefreshed: (cookie: String, rotatedToken: String?) -> Unit = { _, _ -> }
-    ): Result<OnlineRecordReport> =
-        UnicomExtrasClient.queryOnlineRecords(account, year, month, day, onCredentialsRefreshed)
-
-    internal fun parseDailySignResponse(httpCode: Int, body: String): Result<String> =
-        UnicomExtrasClient.parseDailySignResponse(httpCode, body)
-
-    suspend fun performDailySignIn(account: CarrierAccount): Result<Pair<String, Pair<String?, String?>>> =
-        UnicomExtrasClient.performDailySignIn(account)
-
-    fun formatOnlineRecordDateParts(year: Int, month: Int, day: Int): Triple<String, String, String> =
-        UnicomExtrasClient.formatOnlineRecordDateParts(year, month, day)
-
-    fun isExemptRecordFlowType(flowType: String): Boolean =
-        UnicomExtrasClient.isExemptRecordFlowType(flowType)
-
-    fun buildClashAntiLeakRules(
-        records: List<OnlineRecordEntry>,
-        targetPolicy: String = "PROXY"
-    ): String = UnicomExtrasClient.buildClashAntiLeakRules(records, targetPolicy)
+    suspend fun queryOrderedProducts(account: CarrierAccount): Result<OrderedProductsReport> =
+        UnicomExtrasClient.queryOrderedProducts(account)
 
     private fun formatMb(mb: Double): String {
         return if (mb >= 1024.0) {

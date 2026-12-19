@@ -572,20 +572,6 @@ class Wave9ProtocolAndHealthTest {
     }
 
     @Test
-    fun unicomOnlineRecordReport_carriesOptionalRotatedCookieAndToken() {
-        val report = com.iosflow.monitor.network.UnicomClient.OnlineRecordReport(
-            queryTime = "2026-12-18 01:40:00",
-            totalCount = 2,
-            warmTip = "",
-            records = emptyList(),
-            updatedCookie = "ecs_token=newToken123; mut=1",
-            updatedToken = "rotated_token_xyz"
-        )
-        assertEquals("ecs_token=newToken123; mut=1", report.updatedCookie)
-        assertEquals("rotated_token_xyz", report.updatedToken)
-    }
-
-    @Test
     fun sessionHealthAnalyzer_distinguishesEncryptedCmccEnvelopeAppCookieAndH5Gateway() {
         val encryptedEnv = MobileClient.encryptCmccAppEnvelopeForTest(
             """{"tel":"13800138000","xk":"xkVal999","cid":"cid1","cv":"12.5.0"}"""
@@ -1016,56 +1002,6 @@ class Wave9ProtocolAndHealthTest {
         )
         assertEquals(16, leftX)
         assertEquals(2258, bottomY)
-    }
-
-    @Test
-    fun unicomClient_buildClashAntiLeakRules_prunesCoveredSubdomainsRejectsGarbageAndKeepsValidIpv4Cidr() {
-        val records = listOf(
-            com.iosflow.monitor.network.UnicomClient.OnlineRecordEntry("通用流量", "v.qq.com", "", ""),
-            com.iosflow.monitor.network.UnicomClient.OnlineRecordEntry("通用流量", "btrace.qq.com", "", ""),
-            com.iosflow.monitor.network.UnicomClient.OnlineRecordEntry("通用流量", "qq.com", "", ""),
-            com.iosflow.monitor.network.UnicomClient.OnlineRecordEntry("通用流量", "公网业务.", "", ""),
-            com.iosflow.monitor.network.UnicomClient.OnlineRecordEntry("通用流量", "未知", "", ""),
-            com.iosflow.monitor.network.UnicomClient.OnlineRecordEntry("通用流量", "999.999.999.999", "", ""),
-            com.iosflow.monitor.network.UnicomClient.OnlineRecordEntry("通用流量", "111.206.25.10", "", ""),
-            com.iosflow.monitor.network.UnicomClient.OnlineRecordEntry("定向免流", "mvideo.cn", "", "")
-        )
-        val rules = com.iosflow.monitor.network.UnicomClient.buildClashAntiLeakRules(records)
-        assertTrue(rules.contains("DOMAIN-SUFFIX,qq.com,PROXY"))
-        assertTrue(rules.contains("IP-CIDR,111.206.25.10/32,PROXY,no-resolve"))
-        assertFalse(rules.contains("v.qq.com"))
-        assertFalse(rules.contains("btrace.qq.com"))
-        assertFalse(rules.contains("mvideo.cn"))
-        assertFalse(rules.contains("999.999.999.999"))
-        assertFalse(rules.contains("公网业务"))
-    }
-
-    @Test
-    fun unicomClient_buildClashAntiLeakRules_extractsDomainsFromLabeledTextAndFullUrlsWithPorts() {
-        val records = listOf(
-            com.iosflow.monitor.network.UnicomClient.OnlineRecordEntry(
-                "通用流量",
-                "腾讯视频(apd-vlive.apdcdn.tc.qq.com)",
-                "",
-                ""
-            ),
-            com.iosflow.monitor.network.UnicomClient.OnlineRecordEntry(
-                "通用流量",
-                "https://api.bilibili.com:8443/x/web-interface/nav?mid=1",
-                "",
-                ""
-            ),
-            com.iosflow.monitor.network.UnicomClient.OnlineRecordEntry(
-                "通用流量",
-                "http://223.5.5.5:8080/dns-query",
-                "",
-                ""
-            )
-        )
-        val rules = com.iosflow.monitor.network.UnicomClient.buildClashAntiLeakRules(records, targetPolicy = "DIRECT")
-        assertTrue(rules.contains("DOMAIN-SUFFIX,apd-vlive.apdcdn.tc.qq.com,DIRECT"))
-        assertTrue(rules.contains("DOMAIN-SUFFIX,api.bilibili.com,DIRECT"))
-        assertTrue(rules.contains("IP-CIDR,223.5.5.5/32,DIRECT,no-resolve"))
     }
 
     @Test
@@ -1748,30 +1684,6 @@ class Wave9ProtocolAndHealthTest {
         assertEquals(
             listOf("vod.miguvideo.com", "pull.free.video.10010.com"),
             HostBatchParser.parseHosts(input)
-        )
-    }
-
-    @Test
-    fun unicomOnlineRecordSheet_sanitizeOnlineRecordCsvCell_stripsNewlinesCommasAndFormulaPrefixes() {
-        assertEquals(
-            "'=CMD()",
-            com.iosflow.monitor.ui.screens.sanitizeOnlineRecordCsvCell("=CMD()")
-        )
-        assertEquals(
-            "'+123",
-            com.iosflow.monitor.ui.screens.sanitizeOnlineRecordCsvCell("+123")
-        )
-        assertEquals(
-            "'-1",
-            com.iosflow.monitor.ui.screens.sanitizeOnlineRecordCsvCell("-1")
-        )
-        assertEquals(
-            "'@SUM(A1)",
-            com.iosflow.monitor.ui.screens.sanitizeOnlineRecordCsvCell("@SUM(A1)")
-        )
-        assertEquals(
-            "a.example.com  b",
-            com.iosflow.monitor.ui.screens.sanitizeOnlineRecordCsvCell("a.example.com,\nb")
         )
     }
 
@@ -2479,30 +2391,6 @@ class Wave9ProtocolAndHealthTest {
         assertTrue(line2Text.contains("月:1.5G"))
         assertTrue(line2Text.contains("本:15.0M"))
         assertTrue(line2Text.contains("分:250M"))
-    }
-
-    @Test
-    fun unicomClient_parseDailySignResponse_handlesSuccessAlreadySignedAndAuthExpired() {
-        val okRes = com.iosflow.monitor.network.UnicomClient.parseDailySignResponse(
-            200,
-            """{"status":"0000","data":{"prizeName":"100MB日包"}}"""
-        )
-        assertTrue(okRes.isSuccess)
-        assertEquals("签到成功：100MB日包", okRes.getOrNull())
-
-        val dupRes = com.iosflow.monitor.network.UnicomClient.parseDailySignResponse(
-            200,
-            """{"status":"0001","msg":"您今日已签到，明天再来"}"""
-        )
-        assertTrue(dupRes.isSuccess)
-        assertEquals("今日已签到", dupRes.getOrNull())
-
-        val expiredRes = com.iosflow.monitor.network.UnicomClient.parseDailySignResponse(
-            200,
-            """{"status":"0002","msg":"请先登录"}"""
-        )
-        assertTrue(expiredRes.isFailure)
-        assertEquals("AUTH_EXPIRED", expiredRes.exceptionOrNull()?.message)
     }
 
     @Test

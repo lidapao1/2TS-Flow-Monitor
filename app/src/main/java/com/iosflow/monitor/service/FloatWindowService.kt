@@ -26,6 +26,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.LinearLayout
+import com.iosflow.monitor.data.DeviceTrafficTracker
 import com.iosflow.monitor.data.FlowStorage
 import com.iosflow.monitor.data.OverlayTemplateEngine
 import com.iosflow.monitor.model.Carrier
@@ -37,7 +38,6 @@ import com.iosflow.monitor.network.MobileClient
 import com.iosflow.monitor.network.MultiCarrierRepository
 import com.iosflow.monitor.network.NetworkEnvInspector
 import com.iosflow.monitor.network.NetworkEnvSnapshot
-import com.iosflow.monitor.network.UnicomClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -50,7 +50,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 /**
@@ -89,9 +88,9 @@ class FloatWindowService : Service() {
     private var consecutiveFailCount = 0
     private var lastAutoResetDateKey = ""
     private var serviceStartMillis = 0L
-    private val lastSignAttemptMs = ConcurrentHashMap<String, Long>()
 
     private val refreshChannel = Channel<Unit>(Channel.CONFLATED)
+    private val screenWakeChannel = Channel<Unit>(Channel.CONFLATED)
     private var pollingJob: Job? = null
     private var speedTickerJob: Job? = null
     private var ipLookupJob: Job? = null
@@ -105,6 +104,21 @@ class FloatWindowService : Service() {
     private var activeEdgeAnimator: android.animation.ValueAnimator? = null
     private var isDraggingOverlay = false
     private var lastNotificationSignature: String = ""
+    private var lastNotifSpeedNotifyMs: Long = 0L
+
+    private fun syncOverlayAttachmentForMode(settings: MonitorSettings = storage.settings.value) {
+        if (!settings.showsDesktopOverlay) {
+            if (overlayRoot != null) {
+                removeOverlaySafely()
+            }
+        } else if (Settings.canDrawOverlays(this)) {
+            if (overlayRoot == null) {
+                createAndAttachOverlay()
+            }
+        } else if (overlayRoot != null) {
+            removeOverlaySafely()
+        }
+    }
 
     private fun currentNetEnv(): NetworkEnvSnapshot {
         return lastObservedNetEnv ?: NetworkEnvInspector.inspect(applicationContext).also {
@@ -138,7 +152,7 @@ class FloatWindowService : Service() {
         ensureForeground()
         KeepAliveScheduler.ensureScheduled(applicationContext)
 
-        if (!Settings.canDrawOverlays(this)) {
+        if (!canRunMonitor(this, storage.settings.value)) {
             storage.setOverlayRunning(false)
             stopSelf()
             return
@@ -152,7 +166,7 @@ class FloatWindowService : Service() {
         lastAutoResetDateKey = storage.getLastAutoResetDate().ifBlank {
             todayKey.also { storage.setLastAutoResetDate(it) }
         }
-        createAndAttachOverlay()
+        syncOverlayAttachmentForMode(storage.settings.value)
         storage.setOverlayRunning(true)
         storage.setOverlayDesired(true)
         QuickMonitorTileService.requestSync(applicationContext, force = true)
@@ -181,20 +195,57 @@ class FloatWindowService : Service() {
             while (isActive) {
                 val settings = storage.settings.value
                 val interactive = runCatching { powerManager.isInteractive }.getOrDefault(true)
-                val shouldSample = interactive && settings.showOverlayNetSpeed && isOverlayEffectivelyVisible(settings)
-                delay(if (shouldSample) 1500L else 5000L)
+                if (!interactive) {
+                    if (liveDownBps != 0L || liveUpBps != 0L) {
+                        liveDownBps = 0L
+                        liveUpBps = 0L
+                    }
+                    // True zero-wakeup screen-off sleep: suspend until ACTION_SCREEN_ON wakes us
+                    withTimeoutOrNull(120_000L) { screenWakeChannel.receive() }
+                    while (screenWakeChannel.tryReceive().isSuccess) { /* drain */ }
+                    val pair = readDeviceRxTxBytes()
+                    prevRx = pair.first
+                    prevTx = pair.second
+                    prevMs = android.os.SystemClock.elapsedRealtime()
+                    continue
+                }
+                val wantsOverlaySpeed = settings.showOverlayNetSpeed && isOverlayEffectivelyVisible(settings)
+                val wantsStatusBarSpeed = settings.monitorDisplayMode != MonitorSettings.DISPLAY_OVERLAY_ONLY &&
+                    settings.statusBarIconMode == MonitorSettings.STATUS_ICON_SPEED
+                val wantsRichNotifSpeed = settings.monitorDisplayMode != MonitorSettings.DISPLAY_OVERLAY_ONLY &&
+                    settings.richNotificationCardEnabled &&
+                    !settings.customNotificationEnabled
+                val shouldSample = wantsOverlaySpeed || wantsStatusBarSpeed || wantsRichNotifSpeed
+                if (!shouldSample) {
+                    delay(15_000L)
+                    val pair = readDeviceRxTxBytes()
+                    prevRx = pair.first
+                    prevTx = pair.second
+                    prevMs = android.os.SystemClock.elapsedRealtime()
+                    continue
+                }
+                delay(1500L)
                 val nowMs = android.os.SystemClock.elapsedRealtime()
                 val (curRx, curTx) = readDeviceRxTxBytes()
                 val dtMs = (nowMs - prevMs).coerceAtLeast(250L)
-                if (shouldSample &&
-                    prevRx >= 0L && curRx >= prevRx && prevTx >= 0L && curTx >= prevTx
-                ) {
+                if (prevRx >= 0L && curRx >= prevRx && prevTx >= 0L && curTx >= prevTx) {
                     val nextDown = ((curRx - prevRx) * 1000L) / dtMs
                     val nextUp = ((curTx - prevTx) * 1000L) / dtMs
                     if (nextDown != liveDownBps || nextUp != liveUpBps) {
+                        val prevNotifIdle = liveDownBps < 512L && liveUpBps < 512L
+                        val nextNotifIdle = nextDown < 512L && nextUp < 512L
                         liveDownBps = nextDown
                         liveUpBps = nextUp
-                        renderOverlay()
+                        if (wantsOverlaySpeed) {
+                            renderOverlay()
+                        }
+                        if ((wantsStatusBarSpeed || wantsRichNotifSpeed) &&
+                            !(prevNotifIdle && nextNotifIdle) &&
+                            nowMs - lastNotifSpeedNotifyMs >= 2000L
+                        ) {
+                            lastNotifSpeedNotifyMs = nowMs
+                            updateNotification()
+                        }
                     }
                 }
                 prevRx = curRx
@@ -217,13 +268,17 @@ class FloatWindowService : Service() {
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     when (intent?.action) {
-                        Intent.ACTION_USER_PRESENT -> triggerDebouncedRefresh()
+                        Intent.ACTION_USER_PRESENT -> {
+                            screenWakeChannel.trySend(Unit)
+                            triggerDebouncedRefresh()
+                        }
                         Intent.ACTION_SCREEN_OFF -> {
                             if (storage.settings.value.energySavingHideWhenScreenOff) {
                                 renderOverlay()
                             }
                         }
                         Intent.ACTION_SCREEN_ON -> {
+                            screenWakeChannel.trySend(Unit)
                             if (storage.settings.value.energySavingHideWhenScreenOff) {
                                 renderOverlay()
                                 triggerDebouncedRefresh()
@@ -304,7 +359,7 @@ class FloatWindowService : Service() {
         ensureForeground()
 
         val action = intent?.action
-        if (action != ACTION_STOP && !Settings.canDrawOverlays(this)) {
+        if (action != ACTION_STOP && !canRunMonitor(this, storage.settings.value)) {
             storage.setOverlayRunning(false)
             stopSelf()
             return START_NOT_STICKY
@@ -350,6 +405,7 @@ class FloatWindowService : Service() {
 
             ACTION_APPLY_SETTINGS -> {
                 val settings = storage.settings.value
+                syncOverlayAttachmentForMode(settings)
                 applyTouchThroughFlag(settings.touchThrough)
                 applyStoredPosition(settings.floatX, settings.floatY)
                 if (settings.compactOverlay != lastCompactModeSetting) {
@@ -368,9 +424,7 @@ class FloatWindowService : Service() {
             }
 
             ACTION_START, null -> {
-                if (overlayRoot == null && Settings.canDrawOverlays(this)) {
-                    createAndAttachOverlay()
-                }
+                syncOverlayAttachmentForMode(storage.settings.value)
                 storage.setOverlayDesired(true)
                 storage.setOverlayRunning(true)
                 triggerDebouncedRefresh()
@@ -476,6 +530,7 @@ class FloatWindowService : Service() {
             ) { settings, _, _, _, activeId ->
                 settings to activeId
             }.collect { (settings, _) ->
+                syncOverlayAttachmentForMode(settings)
                 val compactModeChanged = settings.compactOverlay != lastCompactModeSetting
                 if (compactModeChanged) {
                     isExpanded = false
@@ -506,6 +561,10 @@ class FloatWindowService : Service() {
 
         serviceScope.launch {
             while (isActive) {
+                if (!runCatching { powerManager.isInteractive }.getOrDefault(true)) {
+                    delay(60_000L)
+                    continue
+                }
                 delay(15_000L)
                 val curSettings = storage.settings.value
                 val showsRelativeDuration = isExpanded ||
@@ -620,7 +679,6 @@ class FloatWindowService : Service() {
                 lastAutoResetDateKey = todayKey
                 storage.setLastAutoResetDate(todayKey)
                 storage.resetAllBaselinesToCurrent()
-                storage.clearDailySignMarks()
                 MultiCarrierRepository.resetAllAssetRateLimits()
                 notificationCoordinator.resetAlertStateAndDismiss()
             } else if (persistedKey.isEmpty()) {
@@ -646,6 +704,9 @@ class FloatWindowService : Service() {
         isRefreshingNow = true
         renderOverlay()
         refreshExitIpAsync(settings)
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching { DeviceTrafficTracker.sampleTodayFast(applicationContext) }
+        }
 
         val wakeLock = try {
             powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
@@ -657,7 +718,12 @@ class FloatWindowService : Service() {
         }
 
         try {
-            val result = MultiCarrierRepository.queryFlow(account)
+            var result = MultiCarrierRepository.queryFlow(account)
+            if (result is QueryResult.Error && !result.authExpired && consecutiveFailCount == 0) {
+                delay(1_200L)
+                val retryAccount = storage.activeAccount?.takeIf { it.id == account.id } ?: account
+                result = MultiCarrierRepository.queryFlow(retryAccount)
+            }
             when (result) {
                 is QueryResult.Success -> {
                     consecutiveAuthExpiredCount = 0
@@ -680,26 +746,7 @@ class FloatWindowService : Service() {
                         serviceStartMillis = serviceStartMillis
                     )
                     notificationCoordinator.evaluateLowQuotaAlert(result.snapshot)
-                    val now = System.currentTimeMillis()
-                    if (settings.autoDailySignEnabled && account.carrier == Carrier.UNICOM) {
-                        val todayKey = FlowStorage.formatDateKey(now)
-                        val lastAttempt = lastSignAttemptMs[account.id] ?: 0L
-                        if (!storage.hasSignedInOnDate(account.id, todayKey) && now - lastAttempt >= 2 * 3600_000L) {
-                            lastSignAttemptMs[account.id] = now
-                            serviceScope.launch(Dispatchers.IO) {
-                                UnicomClient.performDailySignIn(account).onSuccess { (msg, creds) ->
-                                    val (newCookie, newToken) = creds
-                                    if (!newCookie.isNullOrBlank() || !newToken.isNullOrBlank()) {
-                                        storage.updateAccountCookieSilently(account.id, newCookie.orEmpty(), newToken)
-                                    }
-                                    storage.markSignedInOnDate(account.id, todayKey)
-                                    storage.appendRequestCacheLog("联通签到", accLabel, msg, "")
-                                }.onFailure { err ->
-                                    storage.appendErrorCacheLog("联通签到", accLabel, err.message ?: "自动签到失败", "")
-                                }
-                            }
-                        }
-                    }
+                    notificationCoordinator.evaluateDailyUsageAlert(result.snapshot)
                 }
 
                 is QueryResult.Error -> {
@@ -1180,6 +1227,13 @@ class FloatWindowService : Service() {
         const val ALERT_CHANNEL_ID = "flow_jump_alert_channel"
         const val ALERT_NOTIFICATION_ID = 2002
         private const val WAKE_LOCK_TAG = "IosFlowMonitor::PollingWakeLock"
+
+        fun canRunMonitor(
+            context: Context,
+            settings: MonitorSettings = FlowStorage.getInstance(context.applicationContext).settings.value
+        ): Boolean {
+            return !settings.requiresOverlayPermission || Settings.canDrawOverlays(context)
+        }
 
         fun start(context: Context) {
             sendAction(context, ACTION_START)

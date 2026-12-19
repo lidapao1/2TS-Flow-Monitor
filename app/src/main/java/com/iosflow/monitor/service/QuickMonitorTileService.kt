@@ -28,7 +28,8 @@ class QuickMonitorTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val storage = FlowStorage.getInstance(applicationContext)
-        if (!Settings.canDrawOverlays(this) || storage.activeAccount == null) {
+        val canRun = FloatWindowService.canRunMonitor(this, storage.settings.value)
+        if (!canRun || storage.activeAccount == null) {
             val launchIntent = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
@@ -75,16 +76,17 @@ class QuickMonitorTileService : TileService() {
             includePublicFreeInDelta = curSettings.includePublicFreeInDelta
         )
 
-        tile.label = "2TS 悬浮窗"
+        val canRun = FloatWindowService.canRunMonitor(this, curSettings)
+        tile.label = if (curSettings.showsDesktopOverlay) "2TS 监控" else "2TS 状态栏"
         tile.state = when {
-            !Settings.canDrawOverlays(this) || activeAcc == null -> Tile.STATE_INACTIVE
+            !canRun || activeAcc == null -> Tile.STATE_INACTIVE
             running -> Tile.STATE_ACTIVE
             else -> Tile.STATE_INACTIVE
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val activeErr = storage.lastErrorByAccount.value[activeAcc?.id]
             tile.subtitle = when {
-                !Settings.canDrawOverlays(this) -> "需授权悬浮"
+                !canRun -> "需授权悬浮"
                 activeAcc == null -> "未选账号"
                 !activeErr.isNullOrBlank() -> if (FlowCalculator.isAuthExpiredErrorMessage(activeErr)) "⚠️ 会话待重登" else "⚠️ 查询异常"
                 running && snapshot != null -> FlowCalculator.resolvePrimaryQuotaDisplay(snapshot).let { q ->

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="notif_text_primary">#FF0F172A</color>
+    <color name="notif_text_secondary">#FF64748B</color>
+    <color name="notif_pill_bg">#120F172A</color>
+    <color name="notif_action_bg">#17007AFF</color>
+    <color name="notif_action_text">#FF007AFF</color>
+    <color name="notif_action_danger_bg">#17FF3B30</color>
+    <color name="notif_action_danger_text">#FFD92D20</color>
+    <color name="notif_accent_blue">#FF007AFF</color>
+    <color name="notif_accent_green">#FF16A34A</color>
+    <color name="notif_accent_orange">#FFEA580C</color>
+    <color name="notif_accent_cyan">#FF0284C7</color>
+</resources>
