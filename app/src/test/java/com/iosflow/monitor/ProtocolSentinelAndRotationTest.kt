@@ -259,6 +259,118 @@ class ProtocolSentinelAndRotationTest {
     }
 
     @Test
+    fun unicom_viceCardflagDistinguishesPrimaryFromCurrentLogin_andNeverGuessesIndexZero() {
+        val secondaryAccount = CarrierAccount(
+            id = "u-vice-login",
+            name = "联通 0002",
+            carrier = Carrier.UNICOM,
+            authMode = AuthMode.MANUAL_COOKIE,
+            phone = "13200000002",
+            cookie = "ecs_token=t2"
+        )
+        // Secondary number is currently logged in and placed at index 0 by Unicom OCS,
+        // while the real primary card (`viceCardflag == "1"`) sits at index 1.
+        val ocsWithViceFirst = """
+            {
+              "packageName": "联通共享套餐",
+              "resources": [
+                {
+                  "type": "flow",
+                  "details": [
+                    {
+                      "flowType": "1",
+                      "feePolicyName": "共享通用流量",
+                      "total": "20480",
+                      "use": "2048",
+                      "remain": "18432",
+                      "viceCardlist": [
+                        { "usernumber": "132****0002", "use": "1536", "viceCardflag": "0", "currentLoginFlag": "1" },
+                        { "usernumber": "131****0001", "use": "512", "viceCardflag": "1", "currentLoginFlag": "0" },
+                        { "usernumber": "133****0003", "use": "0", "viceCardflag": "0", "currentLoginFlag": "0" }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val res1 = UnicomClient.parseFlowResponseForTest(secondaryAccount, ocsWithViceFirst)
+        assertTrue(res1 is QueryResult.Success)
+        val cards1 = (res1 as QueryResult.Success).snapshot.items[0].sharedCards
+        assertEquals(3, cards1.size)
+        assertEquals("主卡131****0001", cards1[0].label)
+        assertEquals(512.0, cards1[0].usedMb, 0.01)
+        assertEquals("副卡132****0002", cards1[1].label)
+        assertEquals(1536.0, cards1[1].usedMb, 0.01)
+        assertEquals("副卡133****0003", cards1[2].label)
+        assertEquals(0.0, cards1[2].usedMb, 0.01)
+
+        // When no explicit role flag is present, never falsely promote index 0 to 主卡.
+        val ocsNoRoleFlags = """
+            {
+              "packageName": "联通共享套餐",
+              "resources": [
+                {
+                  "type": "flow",
+                  "details": [
+                    {
+                      "flowType": "1",
+                      "feePolicyName": "共享通用流量",
+                      "total": "20480",
+                      "use": "2048",
+                      "remain": "18432",
+                      "viceCardlist": [
+                        { "usernumber": "132****0002", "use": "1536", "currentLoginFlag": "1" },
+                        { "usernumber": "131****0001", "use": "512", "currentLoginFlag": "0" }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val res2 = UnicomClient.parseFlowResponseForTest(secondaryAccount, ocsNoRoleFlags)
+        assertTrue(res2 is QueryResult.Success)
+        val cards2 = (res2 as QueryResult.Success).snapshot.items[0].sharedCards
+        assertEquals(2, cards2.size)
+        assertEquals("当前132****0002", cards2[0].label)
+        assertEquals("131****0001", cards2[1].label)
+        assertFalse(cards2.any { it.label.startsWith("主卡") })
+
+        // Ambiguous duplicate primary flags must also stay neutral instead of labeling multiple cards as 主卡.
+        val ocsDupPrimary = """
+            {
+              "packageName": "联通共享套餐",
+              "resources": [
+                {
+                  "type": "flow",
+                  "details": [
+                    {
+                      "flowType": "1",
+                      "feePolicyName": "共享通用流量",
+                      "total": "20480",
+                      "use": "1024",
+                      "remain": "19456",
+                      "viceCardList": [
+                        { "usernumber": "132****0002", "use": "512", "viceCardflag": 1, "currentLoginFlag": 1 },
+                        { "usernumber": "131****0001", "use": "512", "viceCardflag": 1, "currentLoginFlag": 0 }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val res3 = UnicomClient.parseFlowResponseForTest(secondaryAccount, ocsDupPrimary)
+        assertTrue(res3 is QueryResult.Success)
+        val cards3 = (res3 as QueryResult.Success).snapshot.items[0].sharedCards
+        assertEquals(2, cards3.size)
+        assertFalse(cards3.any { it.label.startsWith("主卡") })
+        assertEquals("当前132****0002", cards3[0].label)
+        assertEquals("131****0001", cards3[1].label)
+    }
+
+    @Test
     fun telecom_9999BusyCodeNotAuthExpired_andCarryOverDisambiguated() {
         val busyJson = JSONObject("""{"resultCode":"9999","resultMsg":"系统繁忙，请稍后再试"}""")
         assertFalse(TelecomClient.isTelecomErrorAuthExpired(busyJson))

@@ -1280,56 +1280,101 @@ object UnicomClient : CarrierRepository {
         }
     }
 
+    private fun readCardFlagString(card: JSONObject, vararg keys: String): String {
+        for (key in keys) {
+            if (!card.has(key) || card.isNull(key)) continue
+            val value = card.opt(key)?.toString()?.trim().orEmpty()
+            if (value.isNotEmpty() && !value.equals("null", ignoreCase = true)) {
+                return value
+            }
+        }
+        return ""
+    }
+
     private fun parseSharedCards(obj: JSONObject): List<SharedCardUsage> {
         val arr = obj.optJSONArray("viceCardlist")
             ?: obj.optJSONArray("viceCardList")
             ?: obj.optJSONArray("shareList")
             ?: return emptyList()
         if (arr.length() == 0) return emptyList()
-        var anyExplicitRole = false
+
+        data class RawCard(
+            val masked: String,
+            val usedMb: Double,
+            val explicitPrimary: Boolean?,
+            val isCurrent: Boolean,
+            val originalIndex: Int
+        )
+
+        val rows = ArrayList<RawCard>(arr.length())
         for (i in 0 until arr.length()) {
-            val c = arr.optJSONObject(i) ?: continue
-            val mc = c.optString("mainCard", "").trim()
-            val ct = c.optString("cardType", "").trim()
-            if (mc.isNotEmpty() || ct.isNotEmpty()) {
-                anyExplicitRole = true
-                break
+            val card = arr.optJSONObject(i) ?: continue
+            val cardUnit = card.optString("unit", "").trim()
+            val usedMb = parseUnicomMetricMb(card, "use", -1.0, cardUnit)
+                .let { if (it >= 0.0) it else parseUnicomMetricMb(card, "used", 0.0, cardUnit) }
+                .coerceAtLeast(0.0)
+            val rawPhone = readCardFlagString(card, "usernumber", "viceCardNum", "mobile", "number")
+            if (rawPhone.isBlank()) continue
+            val masked = if (rawPhone.length == 11 && !rawPhone.contains("*")) {
+                "${rawPhone.take(2)}*******${rawPhone.takeLast(2)}"
+            } else {
+                rawPhone
             }
-        }
-        return buildList(arr.length()) {
-            for (i in 0 until arr.length()) {
-                val card = arr.optJSONObject(i) ?: continue
-                val cardUnit = card.optString("unit", "").trim()
-                val usedMb = parseUnicomMetricMb(card, "use", -1.0, cardUnit)
-                    .let { if (it >= 0.0) it else parseUnicomMetricMb(card, "used", 0.0, cardUnit) }
-                    .coerceAtLeast(0.0)
-                val rawPhone = card.optString("usernumber", "")
-                    .ifBlank { card.optString("viceCardNum", "") }
-                    .ifBlank { card.optString("mobile", "") }
-                    .ifBlank { card.optString("number", "") }
-                    .trim()
-                if (rawPhone.isBlank()) continue
-                val masked = if (rawPhone.length == 11 && !rawPhone.contains("*")) {
-                    "${rawPhone.take(2)}*******${rawPhone.takeLast(2)}"
-                } else {
-                    rawPhone
-                }
-                val mainCardFlag = card.optString("mainCard", "").trim()
-                val cardType = card.optString("cardType", "").trim()
-                val isMain = when {
-                    mainCardFlag == "1" || cardType.contains("主") -> true
-                    mainCardFlag == "0" || cardType.contains("副") -> false
-                    !anyExplicitRole -> i == 0
-                    else -> false
-                }
-                val label = when {
-                    masked.startsWith("主卡") || masked.startsWith("副卡") -> masked
-                    isMain -> "主卡$masked"
-                    else -> "副卡$masked"
-                }
-                add(SharedCardUsage(label = label, usedMb = usedMb))
+            // China Unicom OCS returns `viceCardflag` ("1" = primary/主卡, "0" = secondary/副卡)
+            // independently from `currentLoginFlag` ("1" = currently signed-in phone number).
+            // Never fall back to `i == 0` as primary, because Unicom does not guarantee the
+            // primary card sits at index 0 across primary vs secondary logins.
+            val viceCardFlag = readCardFlagString(card, "viceCardflag", "viceCardFlag")
+            val mainCardFlag = readCardFlagString(card, "mainCard", "isMain")
+            val cardType = readCardFlagString(card, "cardType")
+            val currentFlag = readCardFlagString(card, "currentLoginFlag", "currentFlag")
+            val explicitPrimary: Boolean? = when {
+                viceCardFlag == "1" || mainCardFlag == "1" ||
+                    mainCardFlag.equals("true", ignoreCase = true) || cardType.contains("主") -> true
+                viceCardFlag == "0" || mainCardFlag == "0" ||
+                    mainCardFlag.equals("false", ignoreCase = true) || cardType.contains("副") -> false
+                else -> null
             }
+            val isCurrent = currentFlag == "1" || currentFlag.equals("true", ignoreCase = true)
+            rows.add(RawCard(masked, usedMb, explicitPrimary, isCurrent, i))
         }
+        if (rows.isEmpty()) return emptyList()
+
+        val primaryCount = rows.count { it.explicitPrimary == true }
+        val singlePrimary = primaryCount == 1
+
+        val labeled = rows.map { row ->
+            val roleRank: Int
+            val label: String
+            when {
+                row.masked.startsWith("主卡") || row.masked.startsWith("副卡") -> {
+                    roleRank = if (row.masked.startsWith("主卡")) 0 else 1
+                    label = row.masked
+                }
+                singlePrimary && row.explicitPrimary == true -> {
+                    roleRank = 0
+                    label = "主卡${row.masked}"
+                }
+                singlePrimary -> {
+                    roleRank = 1
+                    label = "副卡${row.masked}"
+                }
+                primaryCount == 0 && row.explicitPrimary == false -> {
+                    roleRank = 1
+                    label = "副卡${row.masked}"
+                }
+                else -> {
+                    // Missing or ambiguous (multiple primary flags): never guess index 0 is 主卡.
+                    roleRank = 2
+                    label = if (row.isCurrent) "当前${row.masked}" else row.masked
+                }
+            }
+            Triple(roleRank, row.originalIndex, SharedCardUsage(label = label, usedMb = row.usedMb))
+        }
+
+        return labeled
+            .sortedWith(compareBy<Triple<Int, Int, SharedCardUsage>> { it.first }.thenBy { it.second })
+            .map { it.third }
     }
 
     private fun extractClearNumericField(root: JSONObject, vararg keys: String): Double? {

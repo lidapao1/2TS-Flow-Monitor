@@ -8,7 +8,7 @@
 
 基于 **Kotlin + Jetpack Compose** 构建的 Android 三网（**中国移动 / 中国联通 / 中国电信**）实时套餐余量、通用 / 定向 / 公免跳点监控与低功耗悬浮窗 / 状态栏实时面板客户端。
 
-当前版本：`v2.74.4`（`minSdk 26` / `targetSdk 35`，207 项单元测试通过，Kotlin 编译器 0 警告，Android Lint 0 错误）
+当前版本：`v2.74.5`（`minSdk 26` / `targetSdk 35`，208 项单元测试通过，Kotlin 编译器 0 警告，Android Lint 0 错误）
 
 ## 界面预览
 

@@ -311,7 +311,7 @@ fun AccountEditorSheet(
             val autoSaved = CarrierAccount(
                 id = editingAccount?.id ?: UUID.randomUUID().toString(),
                 name = name.trim().ifBlank {
-                    "${carrier.shortName} ${resolvedPhone.takeLast(4).ifBlank { "主卡" }}"
+                    "${carrier.shortName} ${resolvedPhone.takeLast(4).ifBlank { "账号" }}"
                 },
                 carrier = carrier,
                 authMode = AuthMode.DIRECT_LOGIN,
@@ -330,7 +330,7 @@ fun AccountEditorSheet(
     fun saveDirectLoginResult(res: DirectLoginResult.Success, fallbackPhone: String) {
         val resolvedPhone = res.phone.ifBlank { fallbackPhone.trim() }
         val resolvedName = name.trim().ifBlank {
-            "${carrier.shortName} ${resolvedPhone.takeLast(4).ifBlank { "主卡" }}"
+            "${carrier.shortName} ${resolvedPhone.takeLast(4).ifBlank { "账号" }}"
         }
         val account = CarrierAccount(
             id = editingAccount?.id ?: UUID.randomUUID().toString(),
@@ -394,7 +394,7 @@ fun AccountEditorSheet(
             val candidate = CarrierAccount(
                 id = editingAccount?.id ?: UUID.randomUUID().toString(),
                 name = name.trim().ifBlank {
-                    "${resolvedCarrier.shortName} ${resolvedPhone.takeLast(4).ifBlank { "主卡" }}"
+                    "${resolvedCarrier.shortName} ${resolvedPhone.takeLast(4).ifBlank { "账号" }}"
                 },
                 carrier = resolvedCarrier,
                 authMode = parsedCred.authMode,
@@ -455,7 +455,7 @@ fun AccountEditorSheet(
             CarrierAccount(
                 id = editingAccount?.id ?: UUID.randomUUID().toString(),
                 name = name.trim().ifBlank {
-                    "${resolvedCarrier.shortName} ${resolvedPhone.takeLast(4).ifBlank { "主卡" }}"
+                    "${resolvedCarrier.shortName} ${resolvedPhone.takeLast(4).ifBlank { "账号" }}"
                 },
                 carrier = resolvedCarrier,
                 authMode = parsedCred.authMode,
@@ -857,7 +857,7 @@ fun AccountEditorSheet(
                             label = "账号名称",
                             value = name,
                             onValueChange = { name = it },
-                            placeholder = "如：主卡（留空按尾号命名）"
+                            placeholder = "如：备注名（留空按尾号命名）"
                         )
 
                         IosRowDivider()
