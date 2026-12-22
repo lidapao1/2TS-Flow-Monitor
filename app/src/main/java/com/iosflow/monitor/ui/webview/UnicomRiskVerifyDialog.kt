@@ -301,6 +301,9 @@ fun UnicomRiskVerifyDialog(
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
                             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                            if (isCmccSlider) {
+                                settings.textZoom = 100
+                            }
                             // Keep "unicom" out of User-Agent so loginRisk runs in web postMessage mode (!ms.isInApp())
                             settings.userAgentString =
                                 "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; ${Build.MODEL}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"

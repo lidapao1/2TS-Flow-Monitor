@@ -273,4 +273,31 @@ class CmccAppDirectAuthTest {
         assertEquals("https://yxfk.market.chinamobile.com:8081/mgt/decision-captcha/api/v1", verifyReq.url)
         assertEquals("sid=123&track=s_v3%23abc", String(verifyReq.body!!, StandardCharsets.UTF_8))
     }
+
+    @Test
+    fun cmccCaptchaLocalProxy_htmlLocksVerifyWidthToPreventDragFlexCollapse() {
+        CmccCaptchaLocalProxy(
+            appId = "02aecbb71abe2113e42a602056797e09",
+            isDark = false
+        ).use { proxy ->
+            val htmlConn = java.net.URL(proxy.entryUrl).openConnection() as java.net.HttpURLConnection
+            assertEquals(200, htmlConn.responseCode)
+            val html = htmlConn.inputStream.bufferedReader().readText()
+
+            val verifyRule = Regex("#verify\\s*\\{[^}]*\\}").find(html)?.value.orEmpty()
+            assertTrue("Expected #verify CSS rule in HTML", verifyRule.isNotEmpty())
+            assertTrue(verifyRule.contains("display: block;"))
+            assertTrue(verifyRule.contains("flex: 0 0 auto;"))
+            assertTrue(verifyRule.contains("width: 300px;"))
+            assertFalse("#verify must not use display: flex (shrinks/collapses on drag)", verifyRule.contains("display: flex"))
+
+            assertTrue(html.contains("#verify > div:not([class*=\"overlay\"]):not([class*=\"popup\"])"))
+            assertTrue(html.contains("overflow-x: hidden;"))
+            assertTrue(html.contains("min-height: 100%;"))
+            assertTrue(html.contains("window.innerWidth || document.documentElement.clientWidth || 360"))
+            assertTrue(html.contains("if (!vw || vw < 260) vw = 360;"))
+            assertTrue(html.contains("verifyEl.style.width = w + 'px';"))
+            assertTrue(html.contains(".zw_captcha_loading-style-popup"))
+        }
+    }
 }

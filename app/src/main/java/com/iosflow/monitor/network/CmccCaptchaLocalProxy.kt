@@ -283,13 +283,32 @@ class CmccCaptchaLocalProxy(
               <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
               <style>
                 html, body {
-                  margin: 0; padding: 0; width: 100%; height: 100%;
+                  margin: 0; padding: 16px 0; width: 100%; min-height: 100%;
+                  box-sizing: border-box; overflow-x: hidden;
                   display: flex; flex-direction: column; align-items: center; justify-content: center;
                   font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
                   background: $bg; color: $fg;
                 }
-                #status { font-size: 14px; margin-bottom: 14px; text-align: center; padding: 0 20px; }
-                #verify { min-height: 195px; display: flex; align-items: center; justify-content: center; }
+                #status { font-size: 14px; margin-bottom: 14px; text-align: center; padding: 0 20px; line-height: 1.45; }
+                #verify {
+                  display: block; flex: 0 0 auto;
+                  width: 300px; max-width: calc(100vw - 24px); min-height: 200px;
+                  margin: 0 auto; box-sizing: content-box; position: relative;
+                }
+                #verify > div:not([class*="overlay"]):not([class*="popup"]),
+                #verify .zw_captcha_loading_wrapper,
+                #verify .zw_captcha_loading_box,
+                #verify .zw_captcha_loading_content,
+                #verify .zw_captcha_loading_pic,
+                #verify .zw_captcha_loading_bg {
+                  width: 100%;
+                }
+                @media (max-width: 356px) {
+                  .zw_captcha_loading-style-popup {
+                    padding: 10px !important;
+                    margin-left: -160px !important;
+                  }
+                }
                 #retry {
                   margin-top: 16px; padding: 9px 20px; border-radius: 18px; border: 0;
                   background: #007AFF; color: #FFF; font-size: 13px; font-weight: 600;
@@ -329,7 +348,10 @@ class CmccCaptchaLocalProxy(
                       return;
                     }
                     statusEl.textContent = '请手动拖动官方滑块，通过后将自动完成登录';
-                    var w = Math.min(300, Math.max(220, (document.documentElement.clientWidth || 320) - 24));
+                    var vw = window.innerWidth || document.documentElement.clientWidth || 360;
+                    if (!vw || vw < 260) vw = 360;
+                    var w = Math.min(300, Math.max(220, vw - 24));
+                    verifyEl.style.width = w + 'px';
                     window._zw.Captcha(verifyEl, {
                       appId: ${JSONObject.quote(appId)},
                       language: 'cn',
