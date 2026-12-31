@@ -440,6 +440,15 @@ fun OverviewScreen(
                                 filled = true,
                                 onClick = onNavigateToAccounts
                             )
+                            if (onOpenFlowHistory != null) {
+                                Spacer(modifier = Modifier.height(12.dp))
+                                LiquidPillButton(
+                                    text = "查看本机流量与排行",
+                                    tint = accentColor,
+                                    filled = false,
+                                    onClick = onOpenFlowHistory
+                                )
+                            }
                         }
                     }
                 }

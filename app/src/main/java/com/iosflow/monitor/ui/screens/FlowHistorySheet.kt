@@ -1,5 +1,9 @@
 package com.iosflow.monitor.ui.screens
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -51,6 +55,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -87,6 +92,33 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.max
+
+@Composable
+private fun rememberTodayKey(): String {
+    val context = LocalContext.current
+    val owner = LocalLifecycleOwner.current
+    fun currentKey() = FlowStorage.formatDateKey(System.currentTimeMillis())
+    var day by remember { mutableStateOf(currentKey()) }
+    DisposableEffect(context, owner) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) { day = currentKey() }
+        }
+        val filter = IntentFilter(Intent.ACTION_DATE_CHANGED).apply {
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) day = currentKey()
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose {
+            owner.lifecycle.removeObserver(observer)
+            context.unregisterReceiver(receiver)
+        }
+    }
+    return day
+}
 
 @Composable
 fun FlowHistorySheet(
@@ -126,9 +158,10 @@ fun FlowHistorySheet(
     } else 0.0
     val zeroJumpStreak = remember(history) { FlowCalculator.computeZeroJumpStreak(history) }
     var filterIdx by remember { mutableIntStateOf(0) }
-    var tabMode by remember { mutableIntStateOf(0) }
-    var showClearConfirm by remember { mutableStateOf(false) }
-    val todayKey = remember(dailyStats.size, history.size) { FlowStorage.formatDateKey(System.currentTimeMillis()) }
+    var tabMode by remember(account?.id) { mutableIntStateOf(if (account == null) 2 else 0) }
+    var showClearConfirm by remember(account?.id, tabMode) { mutableStateOf(false) }
+    val todayKey = rememberTodayKey()
+    val todayBill = dailyStats.lastOrNull { it.dateKey == todayKey }
     val jumpCount = remember(history) { history.count { it.stepJumpMb > 0.01 } }
     val freeCount = remember(history) { history.count { it.stepFreeMb > 0.01 } }
     val filteredHistory = remember(history, filterIdx) {
@@ -151,13 +184,13 @@ fun FlowHistorySheet(
         onDismiss = onDismiss,
         overlayHeader = {
             LiquidSubPageGlassHeader(
-                title = "跳点与免流历史",
-                subtitle = accountDisplayTitle,
+                title = if (account == null) "本机流量与排行" else "跳点与免流历史",
+                subtitle = if (account == null) todayKey else accountDisplayTitle,
                 backText = "关闭",
                 onBack = onDismiss,
                 modifier = Modifier.align(Alignment.TopCenter),
                 trailingContent = {
-                    LiquidRealGlassBox(
+                    if (tabMode != 2) LiquidRealGlassBox(
                         shape = CircleShape,
                         blurRadius = 18.dp,
                         tintColor = if (colors.isDark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.56f),
@@ -187,7 +220,7 @@ fun FlowHistorySheet(
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            item {
+            if (account != null) item {
                 IosSegmentedControl(
                     items = listOf("实时轮询", "每日账单", "本机与排行"),
                     selectedIndex = tabMode,
@@ -198,12 +231,13 @@ fun FlowHistorySheet(
                 if (tabMode == 2) {
                     item {
                         DeviceAndAppTrafficTabContent(
-                            todayCarrierJumpMb = dailyStats.lastOrNull { it.dateKey == todayKey }?.domesticDeltaMb
-                                ?: totalJumpMb
+                            todayKey = todayKey,
+                            todayBill = todayBill,
+                            hasAccount = account != null
                         )
                     }
                 } else if (tabMode == 1) {
-                    val exactTodayStat = dailyStats.lastOrNull { it.dateKey == todayKey }
+                    val exactTodayStat = todayBill
                     val displayStat = exactTodayStat ?: dailyStats.lastOrNull()
                     val statDayPrefix = if (exactTodayStat != null || displayStat == null) {
                         "今日"
@@ -276,19 +310,19 @@ fun FlowHistorySheet(
                                 ) {
                                     HistoryMetricCol(
                                         label = "${statDayPrefix}通用",
-                                        value = formatHistoryMb(todayDom),
+                                        value = if (displayStat == null) "—" else formatHistoryMb(todayDom),
                                         valueColor = if (todayDom > 0.01) colors.accentRed else colors.accentGreen,
                                         modifier = Modifier.weight(1f)
                                     )
                                     HistoryMetricCol(
                                         label = "${statDayPrefix}免流",
-                                        value = formatHistoryMb(todayFree),
+                                        value = if (displayStat == null) "—" else formatHistoryMb(todayFree),
                                         valueColor = colors.accentGreen,
                                         modifier = Modifier.weight(1f)
                                     )
                                     HistoryMetricCol(
                                         label = "${statDayPrefix}免流率",
-                                        value = String.format(Locale.US, "%.1f%%", todayRate),
+                                        value = if (todayDom + todayFree <= 0.001) "—" else String.format(Locale.US, "%.1f%%", todayRate),
                                         valueColor = colors.accentBlue,
                                         modifier = Modifier.weight(1f)
                                     )
@@ -565,18 +599,22 @@ fun FlowHistorySheet(
 
 @Composable
 private fun DeviceAndAppTrafficTabContent(
-    todayCarrierJumpMb: Double
+    todayKey: String,
+    todayBill: DailyFlowStat?,
+    hasAccount: Boolean
 ) {
     val colors = LocalLiquidColors.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var refreshSeq by remember { mutableIntStateOf(0) }
-    var rankNetworkTab by remember { mutableIntStateOf(0) } // 0 = 蜂窝数据, 1 = Wi-Fi
-    var hasUsageAccess by remember { mutableStateOf(AppTrafficRankingHelper.hasUsageAccessPermission(context)) }
-    var todayDeviceTraffic by remember { mutableStateOf<DeviceDailyTraffic?>(null) }
-    var appRankingList by remember { mutableStateOf<List<AppTrafficUsageItem>>(emptyList()) }
-    var isLoadingApps by remember { mutableStateOf(false) }
+    var rankNetworkTab by remember { mutableIntStateOf(0) }
+    var hasUsageAccess by remember { mutableStateOf(false) }
+    var todayDeviceTraffic by remember(todayKey) { mutableStateOf<DeviceDailyTraffic?>(null) }
+    var appRankingList by remember(todayKey, rankNetworkTab, refreshSeq) {
+        mutableStateOf<List<AppTrafficUsageItem>?>(null)
+    }
+    var isLoadingApps by remember(todayKey, rankNetworkTab, refreshSeq) { mutableStateOf(true) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -589,38 +627,42 @@ private fun DeviceAndAppTrafficTabContent(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(refreshSeq, rankNetworkTab, hasUsageAccess) {
-        isLoadingApps = hasUsageAccess
-        withContext(Dispatchers.IO) {
-            val (today, _) = DeviceTrafficTracker.sampleTodayAndHistory(context)
-            val apps = if (hasUsageAccess) {
-                AppTrafficRankingHelper.queryTodayTopApps(
-                    context = context,
-                    cellular = (rankNetworkTab == 0),
-                    limit = 18
-                )
-            } else {
-                emptyList()
-            }
-            todayDeviceTraffic = today
-            appRankingList = apps
+    LaunchedEffect(todayKey, refreshSeq) {
+        if (refreshSeq == 0) return@LaunchedEffect
+        todayDeviceTraffic = withContext(Dispatchers.IO) {
+            DeviceTrafficTracker.sampleTodayAndHistory(context).first
+        }.takeIf { it.dateKey == todayKey }
+    }
+
+    LaunchedEffect(todayKey, refreshSeq, rankNetworkTab, hasUsageAccess) {
+        if (!hasUsageAccess) return@LaunchedEffect
+        val cellular = rankNetworkTab == 0
+        // Publish on the main dispatcher only after the cancellable IO call returns.
+        appRankingList = withContext(Dispatchers.IO) {
+            AppTrafficRankingHelper.queryTodayTopApps(context, cellular)
         }
         isLoadingApps = false
     }
 
+    val apps = appRankingList
     val cellMb = todayDeviceTraffic?.cellularMb ?: 0.0
     val wifiMb = todayDeviceTraffic?.wifiMb ?: 0.0
     val totalLocalMb = (cellMb + wifiMb).coerceAtLeast(0.001)
     val cellFraction = (cellMb / totalLocalMb).toFloat().coerceIn(0f, 1f)
-    val comparison = remember(cellMb, todayCarrierJumpMb) {
-        DeviceTrafficTracker.computeRealFreeFlowComparison(
-            localCellularMb = cellMb,
-            carrierDomesticJumpMb = todayCarrierJumpMb
-        )
+    val comparison = remember(todayKey, todayDeviceTraffic, todayBill) {
+        DeviceTrafficTracker.compareToday(todayKey, todayDeviceTraffic, todayBill)
+    }
+    val summary = when {
+        todayDeviceTraffic == null -> "正在读取本机流量…"
+        !hasAccount -> "添加运营商账号后，可对比今日蜂窝用量和通用流量扣费。"
+        todayBill == null -> "暂无今日账单，刷新套餐后可对比本机蜂窝用量和通用流量扣费。"
+        cellMb < 0.05 -> "今日暂无明显蜂窝消耗，使用移动数据后可查看省流率。"
+        comparison == null -> "等待下一次套餐刷新后估算省流率。"
+        else -> comparison.summaryText
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // Card 1: 本机今日蜂窝 vs Wi-Fi & 真实免流省流率对比
+        // Card 1: 本机今日蜂窝与 Wi-Fi 用量
         LiquidGlassCard(cornerRadius = 18.dp, strong = true) {
             Column(
                 modifier = Modifier
@@ -634,7 +676,7 @@ private fun DeviceAndAppTrafficTabContent(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "本机今日网卡流量 & 实测省流对比",
+                        text = "今日网络用量",
                         color = colors.textPrimary,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold
@@ -668,21 +710,21 @@ private fun DeviceAndAppTrafficTabContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     HistoryStatPill(
-                        label = "本机蜂窝消耗",
-                        value = formatHistoryMb(cellMb),
+                        label = "本机蜂窝",
+                        value = if (todayDeviceTraffic == null) "—" else formatHistoryMb(cellMb),
                         valueColor = colors.accentBlue,
                         modifier = Modifier.weight(1f)
                     )
                     HistoryStatPill(
                         label = "本机 Wi-Fi",
-                        value = formatHistoryMb(wifiMb),
+                        value = if (todayDeviceTraffic == null) "—" else formatHistoryMb(wifiMb),
                         valueColor = colors.accentCyan,
                         modifier = Modifier.weight(1f)
                     )
                     HistoryStatPill(
-                        label = "实测省流率",
-                        value = String.format(Locale.US, "%.1f%%", comparison.realFreeRatePct),
-                        valueColor = colors.accentGreen,
+                        label = "估算省流率",
+                        value = comparison?.let { String.format(Locale.US, "%.1f%%", it.realFreeRatePct) } ?: "—",
+                        valueColor = if (comparison == null) colors.textTertiary else colors.accentGreen,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -708,7 +750,7 @@ private fun DeviceAndAppTrafficTabContent(
                 }
 
                 Text(
-                    text = comparison.summaryText,
+                    text = summary,
                     color = colors.textSecondary,
                     fontSize = 12.sp,
                     lineHeight = 17.sp
@@ -725,7 +767,7 @@ private fun DeviceAndAppTrafficTabContent(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "今日应用流量消耗排行（排查偷跑跳点应用）",
+                    text = "今日应用流量排行",
                     color = colors.textPrimary,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold
@@ -771,7 +813,7 @@ private fun DeviceAndAppTrafficTabContent(
                             fontSize = 12.5.sp
                         )
                     }
-                } else if (appRankingList.isEmpty()) {
+                } else if (apps.isNullOrEmpty()) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -779,13 +821,23 @@ private fun DeviceAndAppTrafficTabContent(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (rankNetworkTab == 0) "今日暂无应用蜂窝数据消耗记录" else "今日暂无应用 Wi-Fi 消耗记录",
+                            text = when {
+                                apps == null -> "暂时无法读取系统统计，请检查使用情况访问权限后刷新。"
+                                rankNetworkTab == 0 -> "今日暂无蜂窝用量达到 16 KB 的应用"
+                                else -> "今日暂无 Wi-Fi 用量达到 16 KB 的应用"
+                            },
                             color = colors.textSecondary,
                             fontSize = 12.5.sp
                         )
                     }
                 } else {
-                    appRankingList.forEachIndexed { index, item ->
+                    Text(
+                        text = "按系统统计的全部应用用量计算占比，显示用量达到 16 KB 的前 18 项。",
+                        color = colors.textSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp
+                    )
+                    apps.forEachIndexed { index, item ->
                         if (index > 0) {
                             HorizontalDivider(thickness = 0.5.dp, color = colors.dividerColor)
                         }
@@ -838,7 +890,9 @@ private fun DeviceAndAppTrafficTabContent(
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        text = formatHistoryMb(item.totalMb),
+                                        text = formatHistoryMb(item.totalMb) + " · " +
+                                            if (item.shareFraction < 0.001f) "<0.1%"
+                                            else String.format(Locale.US, "%.1f%%", item.shareFraction * 100),
                                         color = if (rankNetworkTab == 0) colors.accentBlue else colors.accentCyan,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold,

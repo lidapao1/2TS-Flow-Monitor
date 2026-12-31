@@ -1215,28 +1215,10 @@ class FlowStorage private constructor(context: Context) {
             _errorCacheLogs.value = prefs.getString(KEY_ERROR_CACHE_LOGS, null)?.let(::parseCacheLogs) ?: emptyList()
             val loadedHistory = prefs.getString(KEY_HISTORY_MAP, null)?.let(::parseHistoryMap) ?: emptyMap()
             _historyByAccount.value = loadedHistory
-            val loadedDaily = (prefs.getString(KEY_DAILY_STATS_MAP, null)?.let(::parseDailyStatsMap) ?: emptyMap()).toMutableMap()
-            var backfilledDaily = false
-            val allAccIds = (loadedHistory.keys + loadedDaily.keys).toSet()
-            for (accId in allAccIds) {
-                val histList = loadedHistory[accId].orEmpty()
-                val existingDaily = loadedDaily[accId].orEmpty()
-                val hasStructuralSpike = existingDaily.any {
-                    it.domesticDeltaMb >= MAX_PLAUSIBLE_SINGLE_POLL_JUMP_MB ||
-                        it.freeDeltaMb >= MAX_PLAUSIBLE_SINGLE_POLL_FREE_MB
-                }
-                if ((existingDaily.isEmpty() && histList.isNotEmpty()) || hasStructuralSpike) {
-                    val computed = backfillDailyStatsFromHistory(histList)
-                    if (computed.isNotEmpty()) {
-                        loadedDaily[accId] = computed
-                    } else {
-                        loadedDaily.remove(accId)
-                    }
-                    backfilledDaily = true
-                }
-            }
+            val savedDaily = prefs.getString(KEY_DAILY_STATS_MAP, null)?.let(::parseDailyStatsMap)
+            val loadedDaily = restoreDailyStats(savedDaily, loadedHistory)
             _dailyStatsByAccount.value = loadedDaily
-            if (backfilledDaily) {
+            if (loadedDaily != savedDaily.orEmpty()) {
                 persistDailyStats(loadedDaily)
             }
             _pollCountByAccount.value = prefs.getString(KEY_POLL_COUNTS, null)?.let(::parsePollCounts) ?: emptyMap()
@@ -1589,6 +1571,33 @@ class FlowStorage private constructor(context: Context) {
                 )
             }
             return mutable.sortedBy { it.dateKey }.takeLast(MAX_DAILY_STATS_DAYS)
+        }
+
+        internal fun restoreDailyStats(
+            saved: Map<String, List<DailyFlowStat>>?,
+            history: Map<String, List<FlowHistoryEntry>>
+        ): Map<String, List<DailyFlowStat>> {
+            // Only migrate pre-ledger installs. A saved map can omit a deliberately cleared account.
+            if (saved == null) {
+                return history.mapValues { (_, polls) -> backfillDailyStatsFromHistory(polls) }
+                    .filterValues { it.isNotEmpty() }
+            }
+            return saved.mapValues { (id, days) ->
+                // The timeline holds only 60 polls. Never rebuild unaffected days from it.
+                val recovered by lazy { backfillDailyStatsFromHistory(history[id].orEmpty()).associateBy { it.dateKey } }
+                days.mapNotNull { day ->
+                    val samples = day.sampleCount.coerceAtLeast(1)
+                    val badJump = day.domesticDeltaMb >= MAX_PLAUSIBLE_SINGLE_POLL_JUMP_MB * samples
+                    val badFree = day.freeDeltaMb >= MAX_PLAUSIBLE_SINGLE_POLL_FREE_MB * samples
+                    if (!badJump && !badFree) return@mapNotNull day
+                    val replacement = recovered[day.dateKey]
+                    if (badJump && badFree) return@mapNotNull replacement
+                    day.copy(
+                        domesticDeltaMb = if (badJump) replacement?.domesticDeltaMb ?: 0.0 else day.domesticDeltaMb,
+                        freeDeltaMb = if (badFree) replacement?.freeDeltaMb ?: 0.0 else day.freeDeltaMb
+                    )
+                }
+            }
         }
 
         fun backfillDailyStatsFromHistory(history: List<FlowHistoryEntry>): List<DailyFlowStat> {

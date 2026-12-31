@@ -4,9 +4,12 @@ import android.app.usage.NetworkStatsManager
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.TrafficStats
+import android.os.SystemClock
+import android.provider.Settings
+import com.iosflow.monitor.model.DailyFlowStat
 import org.json.JSONArray
 import org.json.JSONObject
-import java.time.LocalDate
+import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
 
@@ -39,6 +42,7 @@ object DeviceTrafficTracker {
     private const val KEY_DATE = "cur_date"
     private const val KEY_LAST_BOOT_MOB = "last_boot_mob"
     private const val KEY_LAST_BOOT_WIFI = "last_boot_wifi"
+    private const val KEY_BOOT_COUNT = "boot_count"
     private const val KEY_ACCUM_MOB = "accum_mob"
     private const val KEY_ACCUM_WIFI = "accum_wifi"
     private const val KEY_HISTORY_JSON = "history_json"
@@ -51,6 +55,7 @@ object DeviceTrafficTracker {
     private var cachedTodayTraffic: DeviceDailyTraffic? = null
 
     private var loadedFromPrefs = false
+    private var bootCount = -1
     private var memDateKey = ""
     private var memLastBootMob = 0L
     private var memLastBootWifi = 0L
@@ -59,7 +64,9 @@ object DeviceTrafficTracker {
     private var memHistory: List<DeviceDailyTraffic> = emptyList()
     private var lastReconcileAndPersistMs = 0L
 
-    fun currentCachedToday(): DeviceDailyTraffic? = cachedTodayTraffic
+    fun currentCachedToday(): DeviceDailyTraffic? = cachedTodayTraffic?.takeIf {
+        it.dateKey == FlowStorage.formatDateKey(System.currentTimeMillis())
+    }
 
     /**
      * Ultra-low-overhead background sampler for 5s–30s polling loops: updates live RAM counters
@@ -79,112 +86,111 @@ object DeviceTrafficTracker {
         forceReconcileAndPersist: Boolean
     ): Pair<DeviceDailyTraffic, List<DeviceDailyTraffic>> {
         val appCtx = context.applicationContext
-        val nowMs = System.currentTimeMillis()
-        val todayKey = FlowStorage.formatDateKey(nowMs)
-
-        val rawMobRx = TrafficStats.getMobileRxBytes().coerceAtLeast(0L)
-        val rawMobTx = TrafficStats.getMobileTxBytes().coerceAtLeast(0L)
-        val curMob = rawMobRx + rawMobTx
-
-        val rawTotRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
-        val rawTotTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
-        val curTotal = (rawTotRx + rawTotTx).coerceAtLeast(curMob)
-        val curWifi = (curTotal - curMob).coerceAtLeast(0L)
-
         synchronized(lock) {
+            // Read time and counters in the same order as we consume them. A foreground
+            // refresh and a service poll can arrive on different IO threads.
+            val nowMs = System.currentTimeMillis()
+            val elapsedMs = SystemClock.elapsedRealtime()
+            val todayKey = FlowStorage.formatDateKey(nowMs)
+            val mob = readBytes(TrafficStats.getMobileRxBytes(), TrafficStats.getMobileTxBytes())
+            val total = readBytes(TrafficStats.getTotalRxBytes(), TrafficStats.getTotalTxBytes())
+            val wifi = if (mob >= 0 && total >= mob) total - mob else -1L
             val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            if (!loadedFromPrefs) {
+            val firstSample = !loadedFromPrefs
+            var rebooted: Boolean? = false
+            if (firstSample) {
                 memDateKey = prefs.getString(KEY_DATE, "").orEmpty()
                 memHistory = parseHistory(prefs.getString(KEY_HISTORY_JSON, "[]").orEmpty())
                 memAccumMob = prefs.getLong(KEY_ACCUM_MOB, 0L).coerceAtLeast(0L)
                 memAccumWifi = prefs.getLong(KEY_ACCUM_WIFI, 0L).coerceAtLeast(0L)
-                memLastBootMob = prefs.getLong(KEY_LAST_BOOT_MOB, curMob)
-                memLastBootWifi = prefs.getLong(KEY_LAST_BOOT_WIFI, curWifi)
+                memLastBootMob = prefs.getLong(KEY_LAST_BOOT_MOB, mob)
+                memLastBootWifi = prefs.getLong(KEY_LAST_BOOT_WIFI, wifi)
+                bootCount = runCatching {
+                    Settings.Global.getInt(appCtx.contentResolver, Settings.Global.BOOT_COUNT, -1)
+                }.getOrDefault(-1)
+                val previousBoot = prefs.getInt(KEY_BOOT_COUNT, -1)
+                rebooted = if (bootCount >= 0 && previousBoot >= 0) bootCount != previousBoot else null
                 loadedFromPrefs = true
             }
 
-            if (memDateKey.isEmpty()) {
-                val (seedMob, seedWifi) = tryQuerySystemDeviceTodayBytes(appCtx, nowMs)
-                memDateKey = todayKey
-                memLastBootMob = curMob
-                memLastBootWifi = curWifi
-                memAccumMob = seedMob
-                memAccumWifi = seedWifi
-                lastReconcileAndPersistMs = nowMs
-                prefs.edit()
-                    .putString(KEY_DATE, todayKey)
-                    .putLong(KEY_LAST_BOOT_MOB, curMob)
-                    .putLong(KEY_LAST_BOOT_WIFI, curWifi)
-                    .putLong(KEY_ACCUM_MOB, seedMob)
-                    .putLong(KEY_ACCUM_WIFI, seedWifi)
-                    .apply()
-                val today = DeviceDailyTraffic(todayKey, seedMob, seedWifi)
-                cachedTodayTraffic = today
-                return today to (memHistory.filterNot { it.dateKey == todayKey } + today)
-            }
-
-            if (memDateKey != todayKey) {
-                if (memAccumMob > 0L || memAccumWifi > 0L) {
+            val newDay = memDateKey != todayKey
+            if (newDay) {
+                if (memDateKey.isNotEmpty() && (memAccumMob > 0L || memAccumWifi > 0L)) {
                     memHistory = (memHistory.filterNot { it.dateKey == memDateKey } +
                         DeviceDailyTraffic(memDateKey, memAccumMob, memAccumWifi)).takeLast(14)
                 }
-                val (seedMob, seedWifi) = tryQuerySystemDeviceTodayBytes(appCtx, nowMs)
+                val archived = memHistory.lastOrNull { it.dateKey == todayKey }
+                memHistory = memHistory.filterNot { it.dateKey == todayKey }
                 memDateKey = todayKey
-                memLastBootMob = curMob
-                memLastBootWifi = curWifi
-                memAccumMob = seedMob
-                memAccumWifi = seedWifi
-                lastReconcileAndPersistMs = nowMs
-                prefs.edit()
-                    .putString(KEY_DATE, todayKey)
-                    .putLong(KEY_LAST_BOOT_MOB, curMob)
-                    .putLong(KEY_LAST_BOOT_WIFI, curWifi)
-                    .putLong(KEY_ACCUM_MOB, seedMob)
-                    .putLong(KEY_ACCUM_WIFI, seedWifi)
-                    .putString(KEY_HISTORY_JSON, encodeHistory(memHistory))
-                    .apply()
-                val today = DeviceDailyTraffic(todayKey, seedMob, seedWifi)
-                cachedTodayTraffic = today
-                return today to (memHistory + today)
+                memLastBootMob = mob
+                memLastBootWifi = wifi
+                memAccumMob = archived?.cellularBytes ?: 0L
+                memAccumWifi = archived?.wifiBytes ?: 0L
+            } else {
+                val mobileSample = advanceCounter(memLastBootMob, mob, rebooted)
+                val wifiSample = advanceCounter(memLastBootWifi, wifi, rebooted)
+                memAccumMob += mobileSample.delta
+                memAccumWifi += wifiSample.delta
+                memLastBootMob = mobileSample.mark
+                memLastBootWifi = wifiSample.mark
             }
 
-            val deltaMob = computeCounterDelta(previousBootBytes = memLastBootMob, currentBootBytes = curMob)
-            val deltaWifi = computeCounterDelta(previousBootBytes = memLastBootWifi, currentBootBytes = curWifi)
-            memAccumMob += deltaMob
-            memAccumWifi += deltaWifi
-            memLastBootMob = curMob
-            memLastBootWifi = curWifi
-
-            val shouldReconcile = forceReconcileAndPersist ||
-                (nowMs - lastReconcileAndPersistMs >= PERSIST_INTERVAL_MS)
-            if (shouldReconcile) {
+            if (newDay || firstSample || forceReconcileAndPersist ||
+                elapsedMs - lastReconcileAndPersistMs >= PERSIST_INTERVAL_MS
+            ) {
                 val (sysMob, sysWifi) = tryQuerySystemDeviceTodayBytes(appCtx, nowMs)
-                if (sysMob > memAccumMob) memAccumMob = sysMob
-                if (sysWifi > memAccumWifi) memAccumWifi = sysWifi
-                lastReconcileAndPersistMs = nowMs
+                memAccumMob = maxOf(memAccumMob, sysMob)
+                memAccumWifi = maxOf(memAccumWifi, sysWifi)
+                lastReconcileAndPersistMs = elapsedMs
                 prefs.edit()
+                    .putString(KEY_DATE, todayKey)
+                    .putInt(KEY_BOOT_COUNT, bootCount)
                     .putLong(KEY_LAST_BOOT_MOB, memLastBootMob)
                     .putLong(KEY_LAST_BOOT_WIFI, memLastBootWifi)
                     .putLong(KEY_ACCUM_MOB, memAccumMob)
                     .putLong(KEY_ACCUM_WIFI, memAccumWifi)
+                    .apply {
+                        if (newDay) putString(KEY_HISTORY_JSON, encodeHistory(memHistory))
+                    }
                     .apply()
             }
 
             val today = DeviceDailyTraffic(todayKey, memAccumMob, memAccumWifi)
             cachedTodayTraffic = today
-            return today to (memHistory.filterNot { it.dateKey == todayKey } + today)
+            return today to (memHistory + today)
         }
     }
 
+    private fun readBytes(rx: Long, tx: Long): Long = if (rx < 0 || tx < 0) -1L else rx + tx
+
+    internal data class CounterSample(val mark: Long, val delta: Long)
+
+    // Wi-Fi is derived from two non-atomic kernel reads. Keep the high-water mark
+    // across small backwards steps, unless the device actually restarted.
+    internal fun advanceCounter(previous: Long, current: Long, rebooted: Boolean?): CounterSample {
+        if (current < 0) return CounterSample(if (rebooted == true) -1L else previous, 0L)
+        if (rebooted == true) return CounterSample(current, current)
+        if (previous < 0) return CounterSample(current, 0L)
+        if (rebooted == false && current < previous) return CounterSample(previous, 0L)
+        return CounterSample(current, computeCounterDelta(previous, current))
+    }
+
     internal fun computeCounterDelta(previousBootBytes: Long, currentBootBytes: Long): Long {
-        val safeCur = currentBootBytes.coerceAtLeast(0L)
-        val safePrev = previousBootBytes.coerceAtLeast(0L)
-        return if (safeCur >= safePrev) {
-            safeCur - safePrev
-        } else {
-            // Device rebooted since last sample: boot counter restarted from 0
-            safeCur
-        }
+        // Legacy installations may not have a saved boot count yet.
+        val current = currentBootBytes.coerceAtLeast(0L)
+        val previous = previousBootBytes.coerceAtLeast(0L)
+        return if (current >= previous) current - previous else current
+    }
+
+    internal fun compareToday(
+        dateKey: String,
+        device: DeviceDailyTraffic?,
+        bill: DailyFlowStat?
+    ): RealFreeFlowComparison? {
+        if (device == null || device.dateKey != dateKey || bill == null || bill.dateKey != dateKey) return null
+        if (bill.sampleCount <= 1 && bill.domesticDeltaMb == 0.0 && bill.freeDeltaMb == 0.0) return null
+        if (device.cellularMb < 0.05 || !bill.domesticDeltaMb.isFinite() || bill.domesticDeltaMb < 0.0) return null
+        return computeRealFreeFlowComparison(device.cellularMb, bill.domesticDeltaMb)
     }
 
     internal fun computeRealFreeFlowComparison(
@@ -205,7 +211,7 @@ object DeviceTrafficTracker {
             cellMb >= jumpMb + 1.0 ->
                 String.format(
                     Locale.US,
-                    "本机蜂窝实际收发 %s，运营商仅计通用 %s，真实省流 %s（实测免流率 %.1f%%）",
+                    "本机蜂窝 %s，当前账号通用跳点 %s，估算节省 %s（%.1f%%）。多卡使用和账单延迟会影响结果。",
                     FlowCalculator.formatMb(cellMb),
                     FlowCalculator.formatMb(jumpMb),
                     FlowCalculator.formatMb(savedMb),
@@ -239,8 +245,9 @@ object DeviceTrafficTracker {
     private fun tryQuerySystemDeviceTodayBytes(context: Context, nowMs: Long): Pair<Long, Long> {
         val nsm = context.getSystemService(Context.NETWORK_STATS_SERVICE) as? NetworkStatsManager
             ?: return 0L to 0L
-        val startOfDayMs = LocalDate.now()
-            .atStartOfDay(ZoneId.systemDefault())
+        val zone = ZoneId.systemDefault()
+        val startOfDayMs = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+            .atStartOfDay(zone)
             .toInstant()
             .toEpochMilli()
         val wifiBytes = runCatching {

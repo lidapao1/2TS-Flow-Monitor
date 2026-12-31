@@ -557,11 +557,10 @@ object FlowCalculator {
         }
         val safeAllowancePerDay = remainMb / daysLeft.toDouble()
         val recent = dailyStats.takeLast(7)
-        val avgDailyDom = if (recent.isNotEmpty()) {
-            recent.sumOf { it.domesticDeltaMb } / recent.size.toDouble()
-        } else {
-            0.0
+        if (recent.isEmpty()) {
+            return "暂无每日账单 · 账期余 ${daysLeft} 天，日均可用 ${formatCompactMb(safeAllowancePerDay)}"
         }
+        val avgDailyDom = recent.sumOf { it.domesticDeltaMb } / recent.size.toDouble()
         return when {
             avgDailyDom <= 0.05 ->
                 "零跳点稳态 · 账期余 ${daysLeft} 天（日均可用 ${formatCompactMb(safeAllowancePerDay)}，当前通用余量充裕）"

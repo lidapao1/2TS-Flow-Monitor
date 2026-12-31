@@ -15,9 +15,8 @@ import android.os.Process
 import android.provider.Settings
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import java.time.LocalDate
+import java.time.Instant
 import java.time.ZoneId
-import kotlin.math.max
 
 data class AppTrafficUsageItem(
     val uid: Int,
@@ -75,14 +74,15 @@ object AppTrafficRankingHelper {
         cellular: Boolean = true,
         startMillisOverride: Long? = null,
         limit: Int = 18
-    ): List<AppTrafficUsageItem> {
+    ): List<AppTrafficUsageItem>? {
         val appCtx = context.applicationContext
-        if (!hasUsageAccessPermission(appCtx)) return emptyList()
+        if (!hasUsageAccessPermission(appCtx)) return null
         val nsm = appCtx.getSystemService(Context.NETWORK_STATS_SERVICE) as? NetworkStatsManager
-            ?: return emptyList()
+            ?: return null
         val nowMs = System.currentTimeMillis()
-        val startMs = startMillisOverride ?: LocalDate.now()
-            .atStartOfDay(ZoneId.systemDefault())
+        val zone = ZoneId.systemDefault()
+        val startMs = startMillisOverride ?: Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+            .atStartOfDay(zone)
             .toInstant()
             .toEpochMilli()
         val netType = if (cellular) ConnectivityManager.TYPE_MOBILE else ConnectivityManager.TYPE_WIFI
@@ -91,11 +91,11 @@ object AppTrafficRankingHelper {
         val txByUid = HashMap<Int, Long>()
 
         runCatching {
-            val stats = nsm.querySummary(netType, null, startMs, nowMs) ?: return emptyList()
+            val stats = nsm.querySummary(netType, null, startMs, nowMs) ?: return null
             try {
                 val bucket = NetworkStats.Bucket()
                 while (stats.hasNextBucket()) {
-                    stats.getNextBucket(bucket)
+                    if (!stats.getNextBucket(bucket)) return null
                     val uid = bucket.uid
                     val rx = bucket.rxBytes.coerceAtLeast(0L)
                     val tx = bucket.txBytes.coerceAtLeast(0L)
@@ -106,36 +106,34 @@ object AppTrafficRankingHelper {
             } finally {
                 runCatching { stats.close() }
             }
-        }
+        }.onFailure { return null }
 
         if (rxByUid.isEmpty()) return emptyList()
 
-        val sortedUids = rxByUid.keys
+        val pm = appCtx.packageManager
+        return rankUsage(rxByUid, txByUid, limit).map { item ->
+            val (label, pkg, icon) = resolveUidDisplay(pm, item.uid)
+            item.copy(appName = label, packageName = pkg, iconBitmap = icon)
+        }
+    }
+
+    internal fun rankUsage(
+        rxByUid: Map<Int, Long>,
+        txByUid: Map<Int, Long>,
+        limit: Int
+    ): List<AppTrafficUsageItem> {
+        // Include small and off-screen apps in the denominator.
+        val total = rxByUid.values.sum() + txByUid.values.sum()
+        if (total <= 0 || limit <= 0) return emptyList()
+        return (rxByUid.keys + txByUid.keys)
             .map { uid ->
                 val rx = rxByUid[uid] ?: 0L
                 val tx = txByUid[uid] ?: 0L
-                Triple(uid, rx, tx)
+                AppTrafficUsageItem(uid, "", "", rx, tx, (rx + tx).toFloat() / total)
             }
-            .filter { (_, rx, tx) -> (rx + tx) >= 16_384L } // >= 16 KB
-            .sortedByDescending { (_, rx, tx) -> rx + tx }
+            .filter { it.totalBytes >= 16_384L }
+            .sortedWith(compareByDescending<AppTrafficUsageItem> { it.totalBytes }.thenBy { it.uid })
             .take(limit)
-
-        if (sortedUids.isEmpty()) return emptyList()
-        val maxTotal = max(1L, sortedUids.first().let { it.second + it.third })
-        val pm = appCtx.packageManager
-
-        return sortedUids.map { (uid, rx, tx) ->
-            val (label, pkg, icon) = resolveUidDisplay(pm, uid)
-            AppTrafficUsageItem(
-                uid = uid,
-                appName = label,
-                packageName = pkg,
-                rxBytes = rx,
-                txBytes = tx,
-                shareFraction = ((rx + tx).toDouble() / maxTotal.toDouble()).toFloat().coerceIn(0.02f, 1f),
-                iconBitmap = icon
-            )
-        }
     }
 
     private fun resolveUidDisplay(
@@ -154,11 +152,7 @@ object AppTrafficRankingHelper {
             if (appInfo != null) {
                 val rawLabel = runCatching { pm.getApplicationLabel(appInfo).toString().trim() }
                     .getOrDefault(primaryPkg)
-                val label = if (pkgs != null && pkgs.size > 1 && !rawLabel.contains("共享")) {
-                    rawLabel
-                } else {
-                    rawLabel
-                }
+                val label = if (pkgs.orEmpty().size > 1) "$rawLabel（共享 UID）" else rawLabel
                 val iconBmp = runCatching {
                     drawableToSmallImageBitmap(pm.getApplicationIcon(appInfo), 72)
                 }.getOrNull()
